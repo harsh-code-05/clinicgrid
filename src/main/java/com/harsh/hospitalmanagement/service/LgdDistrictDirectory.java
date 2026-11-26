@@ -8,8 +8,10 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -45,14 +47,78 @@ public class LgdDistrictDirectory {
             Map.entry(36, List.of("TG", "TS")), Map.entry(37, List.of("LA")));
 
     private final Map<String, LocationSuggestion> districts;
+    private final Map<String, DirectoryLocation> localLocationsById;
+    private final List<DirectoryLocation> localLocations;
     private final Map<String, String> canonicalStates;
     private final Map<String, Set<String>> stateValues;
 
+    private static final Map<String, Set<String>> LOCATION_ALIASES = Map.ofEntries(
+            Map.entry("bandra kurla complex", Set.of("bkc", "bandra kurla complex")),
+            Map.entry("gurugram", Set.of("gurgaon", "gurugram")),
+            Map.entry("bengaluru", Set.of("bangalore", "bengaluru")),
+            Map.entry("mumbai", Set.of("bombay", "mumbai")),
+            Map.entry("kolkata", Set.of("calcutta", "kolkata")),
+            Map.entry("chennai", Set.of("madras", "chennai")),
+            Map.entry("prayagraj", Set.of("allahabad", "prayagraj")),
+            Map.entry("varanasi", Set.of("banaras", "kashi", "varanasi")),
+            Map.entry("visakhapatnam", Set.of("vizag", "visakhapatnam")),
+            Map.entry("thiruvananthapuram", Set.of("trivandrum", "thiruvananthapuram")),
+            Map.entry("kozhikode", Set.of("calicut", "kozhikode")),
+            Map.entry("puducherry", Set.of("pondicherry", "puducherry")),
+            Map.entry("mysuru", Set.of("mysore", "mysuru")),
+            Map.entry("mangaluru", Set.of("mangalore", "mangaluru")),
+            Map.entry("vadodara", Set.of("baroda", "vadodara"))
+    );
+
+    public static Set<String> locationAliases(String name) {
+        if (name == null || name.isBlank()) {
+            return Set.of();
+        }
+        String norm = normalize(name);
+        for (var entry : LOCATION_ALIASES.entrySet()) {
+            if (entry.getKey().equals(norm) || entry.getValue().contains(norm)) {
+                return entry.getValue();
+            }
+        }
+        return Set.of(norm);
+    }
+
+    public static String canonicalLocationName(String name) {
+        if (name == null || name.isBlank()) {
+            return "";
+        }
+        String norm = normalize(name);
+        for (var entry : LOCATION_ALIASES.entrySet()) {
+            if (entry.getKey().equals(norm) || entry.getValue().contains(norm)) {
+                return entry.getKey();
+            }
+        }
+        return norm;
+    }
+
+    public record DirectoryLocation(
+            String id,
+            String name,
+            LocationSuggestion.Type type,
+            String state,
+            String parentCity,
+            double latitude,
+            double longitude
+    ) {
+        public LocationSuggestion toSuggestion() {
+            return new LocationSuggestion(id, name, state, parentCity, type, LocationSuggestion.Source.LOCAL_DIRECTORY, id);
+        }
+    }
+
     public LgdDistrictDirectory() {
+        this("locations/lgd-districts.tsv", "locations/india-localities.tsv");
+    }
+
+    LgdDistrictDirectory(String districtResource, String localitiesResource) {
         Map<String, LocationSuggestion> rows = new LinkedHashMap<>();
         Map<Integer, String> states = new HashMap<>();
         try (var reader = new BufferedReader(new InputStreamReader(
-                new ClassPathResource("locations/lgd-districts.tsv").getInputStream(), StandardCharsets.UTF_8))) {
+                new ClassPathResource(districtResource).getInputStream(), StandardCharsets.UTF_8))) {
             if (!HEADER.equals(reader.readLine())) {
                 throw new IllegalStateException("Unexpected LGD district directory header");
             }
@@ -91,21 +157,235 @@ public class LgdDistrictDirectory {
         });
         canonicalStates = Map.copyOf(names);
         stateValues = Map.copyOf(variants);
+
+        Map<String, DirectoryLocation> localRows = new LinkedHashMap<>();
+        List<DirectoryLocation> localList = new ArrayList<>();
+        int cityCount = 0;
+        try (var reader = new BufferedReader(new InputStreamReader(
+                new ClassPathResource(localitiesResource).getInputStream(), StandardCharsets.UTF_8))) {
+            String header = reader.readLine();
+            if (!"id\tname\ttype\tstate\tparent_city\tlatitude\tlongitude".equals(header)) {
+                throw new IllegalStateException("Unexpected Indian localities directory header");
+            }
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) continue;
+                String[] fields = line.split("\t", -1);
+                if (fields.length != 7 || fields[0].isBlank() || fields[1].isBlank() || fields[2].isBlank()
+                        || fields[3].isBlank() || fields[5].isBlank() || fields[6].isBlank()) {
+                    throw new IllegalStateException("Invalid Indian localities directory row: " + line);
+                }
+                String id = fields[0].strip();
+                String name = fields[1].strip();
+                LocationSuggestion.Type type = LocationSuggestion.Type.valueOf(fields[2].strip());
+                String rawState = fields[3].strip();
+                String state = canonicalStates.get(normalize(rawState));
+                if (state == null) {
+                    throw new IllegalStateException("Unknown state in localities directory: " + rawState);
+                }
+                String parentCity = fields[4].isBlank() ? null : fields[4].strip();
+                if (type == LocationSuggestion.Type.AREA && (parentCity == null || parentCity.isBlank())) {
+                    throw new IllegalStateException("Localities directory contains AREA without parentCity: " + line);
+                }
+                if (type == LocationSuggestion.Type.CITY) {
+                    cityCount++;
+                }
+                double latitude = Double.parseDouble(fields[5].strip());
+                double longitude = Double.parseDouble(fields[6].strip());
+                if (!Double.isFinite(latitude) || !Double.isFinite(longitude)
+                        || latitude < -90.0 || latitude > 90.0 || longitude < -180.0 || longitude > 180.0) {
+                    throw new IllegalStateException("Invalid coordinates in localities directory: " + line);
+                }
+                var loc = new DirectoryLocation(id, name, type, state, parentCity, latitude, longitude);
+                if (localRows.putIfAbsent(id, loc) != null) {
+                    throw new IllegalStateException("Duplicate ID in localities directory: " + id);
+                }
+                localList.add(loc);
+            }
+            if (cityCount == 0) {
+                throw new IllegalStateException("Localities directory contains no valid CITY entries: " + localitiesResource);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot load bundled Indian localities directory: " + localitiesResource, e);
+        }
+        localLocationsById = Map.copyOf(localRows);
+        localLocations = List.copyOf(localList);
     }
 
     public Optional<LocationSuggestion> find(String districtCode) {
-        return districtCode == null ? Optional.empty() : Optional.ofNullable(districts.get(districtCode));
+        if (districtCode == null) {
+            return Optional.empty();
+        }
+        var district = districts.get(districtCode);
+        if (district != null) {
+            return Optional.of(district);
+        }
+        var local = localLocationsById.get(districtCode);
+        return local == null ? Optional.empty() : Optional.of(local.toSuggestion());
     }
 
-    List<LocationSuggestion> search(String input, int limit) {
+    List<LocationSuggestion> searchDistricts(String input, int limit) {
         String query = normalize(input);
         return districts.values().stream()
-                .filter(district -> normalize(district.name()).contains(query))
-                .sorted(Comparator.comparingInt((LocationSuggestion district) -> rank(district.name(), query))
+                .filter(district -> normalize(district.name()).contains(query) || normalize(district.state()).contains(query))
+                .sorted(Comparator.comparingInt((LocationSuggestion district) -> rankCandidate(district.name(), query))
                         .thenComparing(LocationSuggestion::name, String.CASE_INSENSITIVE_ORDER)
                         .thenComparing(LocationSuggestion::state)
                         .thenComparing(LocationSuggestion::id))
                 .limit(limit).toList();
+    }
+
+    List<LocationSuggestion> search(String input, int limit) {
+        String query = normalize(input);
+        List<LocationSuggestion> results = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+
+        record ScoredItem(LocationSuggestion item, int score, int typePriority, String name, String state, String id) {}
+        List<ScoredItem> candidates = new ArrayList<>();
+
+        for (DirectoryLocation loc : localLocations) {
+            int score = rankCandidate(loc.name(), query);
+            if (score > 2) {
+                if (loc.parentCity() != null && normalize(loc.parentCity()).contains(query)) {
+                    score = 4;
+                } else if (normalize(loc.state()).contains(query)) {
+                    score = 5;
+                } else {
+                    continue;
+                }
+            }
+            int typePriority = loc.type() == LocationSuggestion.Type.CITY ? 0 : 2;
+            candidates.add(new ScoredItem(loc.toSuggestion(), score, typePriority, loc.name(), loc.state(), loc.id()));
+        }
+
+        for (LocationSuggestion district : districts.values()) {
+            int score = rankCandidate(district.name(), query);
+            if (score > 2) {
+                if (normalize(district.state()).contains(query)) {
+                    score = 5;
+                } else {
+                    continue;
+                }
+            }
+            int typePriority = 1; // DISTRICT
+            candidates.add(new ScoredItem(district, score, typePriority, district.name(), district.state(), district.id()));
+        }
+
+        candidates.sort(Comparator.comparingInt(ScoredItem::score)
+                .thenComparingInt(ScoredItem::typePriority)
+                .thenComparing(ScoredItem::name, String.CASE_INSENSITIVE_ORDER)
+                .thenComparing(ScoredItem::state)
+                .thenComparing(ScoredItem::id));
+
+        for (ScoredItem candidate : candidates) {
+            String key = candidate.item().type() + ":" + normalize(candidate.item().name()) + ":"
+                    + normalize(candidate.item().state()) + ":"
+                    + (candidate.item().parentCity() == null ? "" : normalize(candidate.item().parentCity()));
+            if (seen.add(key)) {
+                results.add(candidate.item());
+                if (results.size() >= limit) {
+                    break;
+                }
+            }
+        }
+
+        return results;
+    }
+
+    public Optional<LocationSuggestion> nearestCity(double latitude, double longitude) {
+        if (!isWithinIndianTerritory(latitude, longitude)) {
+            return Optional.empty();
+        }
+        final double maxRadiusKm = 50.0;
+        DirectoryLocation closest = null;
+        double minDistance = Double.MAX_VALUE;
+
+        for (DirectoryLocation loc : localLocations) {
+            if (loc.type() != LocationSuggestion.Type.CITY) continue;
+            double dist = haversineDistanceKm(latitude, longitude, loc.latitude(), loc.longitude());
+            if (dist < minDistance) {
+                minDistance = dist;
+                closest = loc;
+            }
+        }
+
+        if (closest != null && minDistance <= maxRadiusKm) {
+            return Optional.of(closest.toSuggestion());
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isWithinIndianTerritory(double lat, double lon) {
+        if (lat < 6.7 || lat > 37.2 || lon < 68.1 || lon > 97.4) {
+            return false;
+        }
+        // Maritime & international waters south of mainland India (lat < 8.0°N and west of Andaman lon < 92.0°E)
+        if (lat < 8.0 && lon < 92.0) {
+            return false;
+        }
+        // Sri Lanka territorial exclusion
+        if (lat >= 5.8 && lat <= 10.0 && lon >= 79.5 && lon <= 82.0) {
+            return false;
+        }
+        // 1. Pakistan borders:
+        // - Punjab / Lahore region west of international border (Attari/Wagah ~74.57°E)
+        if (lat >= 30.5 && lat <= 32.5 && lon < 74.55) {
+            return false;
+        }
+        // - Northern Pakistan / Sialkot / Rawalpindi / Islamabad west of ~73.9°E
+        if (lat >= 32.5 && lat <= 34.5 && lon < 73.90) {
+            return false;
+        }
+        // - Rajasthan / Sindh border region west of ~69.5°E
+        if (lat >= 24.5 && lat <= 28.5 && lon < 69.50) {
+            return false;
+        }
+        // 2. Nepal borders:
+        // - Central & Northern Nepal
+        if (lat >= 27.4 && lat <= 30.4 && lon >= 80.1 && lon <= 88.19) {
+            return false;
+        }
+        // - Eastern Nepal corridor west of Mechi river (~88.19°E) near Siliguri (covers Jhapa/Morang/Kakarbhitta)
+        if (lat >= 26.35 && lat < 27.4 && lon >= 87.0 && lon <= 88.19) {
+            return false;
+        }
+        // 3. Bhutan border (core territory avoiding Tawang at lon > 91.8°E and Sikkim at lon < 88.9°E)
+        if (lat >= 27.1 && lat <= 28.2 && lon >= 89.0 && lon <= 91.50) {
+            return false;
+        }
+        // 4. Bangladesh borders:
+        // - Central corridor (including Akhaura near Agartala)
+        if (lat >= 21.5 && lat <= 25.5 && lon > 88.9 && lon < 91.27) {
+            return false;
+        }
+        // - Satchari / Habiganj / Chunarughat border corridor west of Tripura border (~91.60°E)
+        if (lat >= 24.0 && lat <= 24.5 && lon > 88.9 && lon < 91.60) {
+            return false;
+        }
+        // - Southeastern coastal corridor (Chittagong)
+        if (lat >= 21.5 && lat <= 23.0 && lon >= 91.27 && lon < 92.2) {
+            return false;
+        }
+        // - Northern Bangladesh corridor (Tetulia / Panchagarh / Banglabandha) south of Siliguri
+        if (lat >= 25.5 && lat <= 26.65 && lon >= 88.25 && lon <= 88.65) {
+            return false;
+        }
+        // 5. Myanmar borders (east of Mizoram / Chin State border ~93.5°E)
+        if (lat >= 21.5 && lat <= 24.0 && lon > 93.50) {
+            return false;
+        }
+        return true;
+    }
+
+    private static double haversineDistanceKm(double lat1, double lon1, double lat2, double lon2) {
+        final double r = 6371.0;
+        double dLat = Math.toRadians(lat2 - lat1);
+        double dLon = Math.toRadians(lon2 - lon1);
+        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+                + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
+                * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+        double c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+        return r * c;
     }
 
     Optional<String> canonicalState(String value) {
@@ -120,11 +400,25 @@ public class LgdDistrictDirectory {
         return value.strip().toLowerCase(Locale.ROOT);
     }
 
-    private static int rank(String name, String query) {
+    private static int rankCandidate(String name, String query) {
         String normalized = normalize(name);
         if (normalized.equals(query)) {
             return 0;
         }
-        return normalized.startsWith(query) ? 1 : 2;
+        if (normalized.startsWith(query)) {
+            return 1;
+        }
+        Set<String> aliases = locationAliases(name);
+        for (String alias : aliases) {
+            if (alias.equals(query)) return 0;
+            if (alias.startsWith(query)) return 1;
+        }
+        if (normalized.contains(query)) {
+            return 2;
+        }
+        for (String alias : aliases) {
+            if (alias.contains(query)) return 2;
+        }
+        return 3;
     }
 }

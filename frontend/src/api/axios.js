@@ -1,5 +1,6 @@
 
 import axios from 'axios';
+import { isValidPatientRedirect } from '../utils/patientRedirect.js';
 
 export function resolveApiBaseUrl(rawUrl = (typeof import.meta !== 'undefined' ? import.meta.env?.VITE_API_BASE_URL : undefined)) {
   if (typeof rawUrl !== 'string') {
@@ -13,17 +14,25 @@ export function resolveApiBaseUrl(rawUrl = (typeof import.meta !== 'undefined' ?
   return stripped || '/api';
 }
 
-export function resolveOAuthLoginUrl(rawBaseUrl = (typeof import.meta !== 'undefined' ? import.meta.env?.VITE_API_BASE_URL : undefined)) {
+export function resolveOAuthLoginUrl(
+  rawBaseUrl = (typeof import.meta !== 'undefined' ? import.meta.env?.VITE_API_BASE_URL : undefined),
+  redirectPath = undefined,
+) {
   const resolved = resolveApiBaseUrl(rawBaseUrl);
+  let baseOAuthUrl = '/oauth2/authorization/google';
   if (/^https?:\/\//i.test(resolved)) {
     try {
       const url = new URL(resolved);
-      return `${url.origin}/oauth2/authorization/google`;
+      baseOAuthUrl = `${url.origin}/oauth2/authorization/google`;
     } catch {
       // fallback
     }
   }
-  return '/oauth2/authorization/google';
+  if (typeof redirectPath === 'string' && redirectPath.trim() && isValidPatientRedirect(redirectPath)) {
+    const trimmed = redirectPath.trim();
+    baseOAuthUrl += (baseOAuthUrl.includes('?') ? '&' : '?') + `redirect=${encodeURIComponent(trimmed)}`;
+  }
+  return baseOAuthUrl;
 }
 
 export function createApiClient(adapter, baseURL = resolveApiBaseUrl()) {
@@ -69,6 +78,7 @@ export function createApiClient(adapter, baseURL = resolveApiBaseUrl()) {
 
   client.interceptors.response.use(undefined, (error) => {
     if (error.response?.status === 401 && error.config?.url !== '/auth/login'
+        && !error.config?.skipSessionExpiry
         && session && error.config?.appSession === session) {
       client.clearSession();
       expiryListeners.forEach((listener) => listener());

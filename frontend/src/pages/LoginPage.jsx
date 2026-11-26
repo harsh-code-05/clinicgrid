@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import api, { resolveOAuthLoginUrl } from '../api/axios';
 import { mutationErrorMessage, requireJsonResponse } from '../api/responseValidation';
 import { useAuth } from '../context/useAuth';
+import { clearOAuthRedirect, getSafePatientRedirect, saveOAuthRedirect } from '../utils/patientRedirect';
 import './LoginPage.css';
 
 /**
@@ -24,58 +25,10 @@ function getDashboardPath(role) {
   }
 }
 
-/**
- * Strictly validates that a redirect target is a safe internal patient route.
- * Rejects protocol-relative URLs, absolute URLs, backslashes, double slashes,
- * and host-confusion prefixes like /patient.evil.com.
- */
-export function isValidPatientRedirect(target) {
-  if (typeof target !== 'string' || !target.trim()) {
-    return false;
-  }
-  const trimmed = target.trim();
 
-  // Reject protocol-relative URLs (e.g. //evil.example)
-  if (trimmed.startsWith('//')) {
-    return false;
-  }
-
-  // Reject backslashes or percent-encoded backslashes (%5c / %5C)
-  if (trimmed.includes('\\') || /%5c/i.test(trimmed)) {
-    return false;
-  }
-
-  // Reject absolute URLs with schemes (http:, https:, javascript:, data:, etc.)
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
-    return false;
-  }
-
-  // Must begin with "/patient"
-  if (!trimmed.startsWith('/patient')) {
-    return false;
-  }
-
-  // Reject double slashes anywhere in the path (e.g. /patient//evil.com)
-  if (trimmed.includes('//')) {
-    return false;
-  }
-
-  // Character immediately following "/patient" must be end-of-string, '?', or '/'
-  // This rejects "/patient.evil.com", "/patients", etc.
-  const charAfter = trimmed.charAt('/patient'.length);
-  if (charAfter !== '' && charAfter !== '?' && charAfter !== '/') {
-    return false;
-  }
-
-  return true;
-}
-
-export function getSafePatientRedirect(redirect) {
-  return isValidPatientRedirect(redirect) ? redirect.trim() : null;
-}
 
 export default function LoginPage() {
-  const { user, loading, sessionExpired, refreshUser } = useAuth();
+  const { user, loading, sessionExpired, refreshUser, clearAuthRedirectSuppression } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
@@ -90,11 +43,22 @@ export default function LoginPage() {
       ? 'Doctor registration submitted successfully! Please sign in to access your dashboard and verification portal.'
       : '';
   const [errorMessage, setErrorMessage] = useState(() => {
-    return searchParams.get('error')
-      ? 'Google sign-in could not be completed. If you use a password for this account, sign in with your password.'
-      : '';
+    if (searchParams.get('error')) {
+      return 'Google sign-in could not be completed. If you use a password for this account, sign in with your password.';
+    }
+    return '';
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Clear saved redirect once navigation commits or on OAuth error, and lift logout suppression once on public /login
+  useEffect(() => {
+    if (searchParams.get('error') || (!loading && user)) {
+      clearOAuthRedirect();
+    }
+    if (!loading && !user && typeof clearAuthRedirectSuppression === 'function') {
+      clearAuthRedirectSuppression();
+    }
+  }, [searchParams, loading, user, clearAuthRedirectSuppression]);
 
   // If already authenticated and done loading, redirect to role dashboard or redirect target
   if (!loading && user) {
@@ -105,6 +69,20 @@ export default function LoginPage() {
     }
     return <Navigate to={getDashboardPath(user.role)} replace />;
   }
+
+  const handleGoogleClick = (e) => {
+    clearOAuthRedirect();
+    const redirect = searchParams.get('redirect');
+    if (redirect) {
+      saveOAuthRedirect(redirect);
+    }
+    if (typeof window !== 'undefined' && window.location?.hostname?.endsWith('.clinicgrid.tech') && window.location.hostname !== 'clinicgrid.tech') {
+      if (e?.preventDefault) e.preventDefault();
+      const safeRedirect = getSafePatientRedirect(redirect);
+      const targetQuery = safeRedirect ? `?redirect=${encodeURIComponent(safeRedirect)}` : '';
+      window.location.href = `https://clinicgrid.tech/login${targetQuery}`;
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -272,7 +250,11 @@ export default function LoginPage() {
           <span>or</span>
         </div>
 
-        <a href={resolveOAuthLoginUrl()} className="google-login-btn">
+        <a
+          href={resolveOAuthLoginUrl(undefined, getSafePatientRedirect(searchParams.get('redirect')))}
+          className="google-login-btn"
+          onClick={handleGoogleClick}
+        >
           <svg
             className="google-icon"
             viewBox="0 0 24 24"

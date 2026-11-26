@@ -287,8 +287,7 @@ export default function PatientDashboard() {
   // Handle Logout
   const handleLogout = async () => {
     try {
-      await logout();
-      navigate('/login');
+      await logout(() => navigate('/login', { replace: true }));
     } catch (err) {
       console.error('Logout error:', err);
     }

@@ -56,8 +56,26 @@ public class LocationSearchService {
         UUID sessionId = token == null ? null : sessionId(token);
         var result = !google.enabled() || sessionId == null
                 ? new Results(List.of(), GoogleStatus.DISABLED) : searchGoogle(input, sessionId);
-        var combined = new ArrayList<>(result.suggestions());
-        combined.addAll(districts.search(input, MAX_RESULTS - combined.size()));
+        var combined = new ArrayList<LocationSuggestion>();
+        Set<String> seen = new HashSet<>();
+        for (var s : result.suggestions()) {
+            String key = s.type() + ":" + LgdDistrictDirectory.canonicalLocationName(s.name()) + ":" + normalize(s.state())
+                    + ":" + (s.parentCity() == null ? "" : LgdDistrictDirectory.canonicalLocationName(s.parentCity()));
+            if (seen.add(key)) {
+                combined.add(s);
+            }
+        }
+        var localResults = (result.googleStatus() == GoogleStatus.DISABLED || result.googleStatus() == GoogleStatus.UNAVAILABLE || result.suggestions().isEmpty())
+                ? districts.search(input, MAX_RESULTS)
+                : districts.searchDistricts(input, MAX_RESULTS);
+        for (var s : localResults) {
+            String key = s.type() + ":" + LgdDistrictDirectory.canonicalLocationName(s.name()) + ":" + normalize(s.state())
+                    + ":" + (s.parentCity() == null ? "" : LgdDistrictDirectory.canonicalLocationName(s.parentCity()));
+            if (seen.add(key)) {
+                combined.add(s);
+                if (combined.size() >= MAX_RESULTS) break;
+            }
+        }
         return new Results(List.copyOf(combined), result.googleStatus());
     }
 
@@ -166,14 +184,20 @@ public class LocationSearchService {
     public Optional<LocationSuggestion> nearby(BigDecimal latitude, BigDecimal longitude) {
         String lat = latitude.setScale(3, RoundingMode.HALF_UP).toPlainString();
         String lng = longitude.setScale(3, RoundingMode.HALF_UP).toPlainString();
-        return google.reverse(lat, lng)
-                .filter(response -> response.results() != null)
-                .stream().flatMap(response -> response.results().stream())
-                .filter(result -> result != null && validPlaceId(result.placeId())
-                        && hasType(result.types(), "locality"))
-                .flatMap(result -> resolveAddress(result.placeId(), Type.CITY, Source.GOOGLE_GEOCODING,
-                        result.types(), result.addressComponents()).stream())
-                .findFirst();
+        if (google.enabled()) {
+            var googleResult = google.reverse(lat, lng)
+                    .filter(response -> response.results() != null)
+                    .stream().flatMap(response -> response.results().stream())
+                    .filter(result -> result != null && validPlaceId(result.placeId())
+                            && hasType(result.types(), "locality"))
+                    .flatMap(result -> resolveAddress(result.placeId(), Type.CITY, Source.GOOGLE_GEOCODING,
+                            result.types(), result.addressComponents()).stream())
+                    .findFirst();
+            if (googleResult.isPresent()) {
+                return googleResult;
+            }
+        }
+        return districts.nearestCity(latitude.doubleValue(), longitude.doubleValue());
     }
 
     private Optional<LocationSuggestion> resolveAddress(String id, Type type, Source source, List<String> types,
@@ -211,13 +235,41 @@ public class LocationSearchService {
 
     public Filter resolveFilter(String id, String type, String name, String state, String parentCity) {
         if ("DISTRICT".equals(type)) {
+            if (id == null || !id.matches("^[1-9][0-9]{0,8}$")) {
+                throw new BadRequestException("Invalid LGD district code.");
+            }
             var district = districts.find(id)
+                    .filter(d -> d.type() == LocationSuggestion.Type.DISTRICT)
                     .orElseThrow(() -> new BadRequestException("Unknown LGD district code."));
             return new Filter(null, Set.of(), Integer.valueOf(district.id()), null);
+        }
+        if (id != null && id.matches("^[1-9][0-9]{0,8}$")) {
+            throw new BadRequestException("LGD district code cannot be used as a " + type + " filter.");
         }
         if (validPlaceId(id) && validLabel(name) && validLabel(state)) {
             Set<String> states = districts.stateValues(state);
             if (!states.isEmpty()) {
+                if (id.startsWith("loc-")) {
+                    var localOpt = districts.find(id);
+                    if (localOpt.isEmpty()) {
+                        throw new BadRequestException("Unknown location ID: " + id);
+                    }
+                    var local = localOpt.get();
+                    if (!local.type().name().equalsIgnoreCase(type)) {
+                        throw new BadRequestException("Location ID and type mismatch: " + id + " is not " + type);
+                    }
+                    if (!local.name().equalsIgnoreCase(name.trim())) {
+                        throw new BadRequestException("Location name mismatch for ID: " + id);
+                    }
+                    if (!districts.stateValues(local.state()).contains(normalize(state))) {
+                        throw new BadRequestException("Location state mismatch for ID: " + id);
+                    }
+                    if ("AREA".equals(type) && local.parentCity() != null && validLabel(parentCity)) {
+                        if (!local.parentCity().equalsIgnoreCase(parentCity.trim())) {
+                            throw new BadRequestException("Location parentCity mismatch for ID: " + id);
+                        }
+                    }
+                }
                 if ("CITY".equals(type)) {
                     return new Filter(normalize(name), states, null, null);
                 }
@@ -319,7 +371,17 @@ public class LocationSearchService {
 
     public record Results(List<LocationSuggestion> suggestions, GoogleStatus googleStatus) {}
 
-    public record Filter(String city, Set<String> states, Integer districtCode, String locality) {}
+    public record Filter(String city, Set<String> states, Integer districtCode, String locality) {
+        public Set<String> cityAliases() {
+            if (city == null) return Set.of();
+            return LgdDistrictDirectory.locationAliases(city);
+        }
+
+        public Set<String> localityAliases() {
+            if (locality == null) return Set.of();
+            return LgdDistrictDirectory.locationAliases(locality);
+        }
+    }
 
     private record PredictionAddress(String state, String parentCity) {}
 

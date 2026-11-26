@@ -161,8 +161,7 @@ export default function AdminDashboard() {
   // Logout Handler
   const handleLogout = async () => {
     try {
-      await logout();
-      navigate('/login');
+      await logout(() => navigate('/login', { replace: true }));
     } catch (err) {
       console.error('Logout error:', err);
     }

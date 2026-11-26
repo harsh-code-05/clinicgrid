@@ -29,6 +29,24 @@ test('resolveOAuthLoginUrl resolves relative path or split-origin backend origin
   assert.equal(resolveOAuthLoginUrl('http://localhost:8080/api/'), 'http://localhost:8080/oauth2/authorization/google');
 });
 
+test('resolveOAuthLoginUrl preserves and encodes redirectPath parameter', () => {
+  assert.equal(
+    resolveOAuthLoginUrl(undefined, '/patient?doctorId=42'),
+    '/oauth2/authorization/google?redirect=%2Fpatient%3FdoctorId%3D42',
+  );
+  assert.equal(
+    resolveOAuthLoginUrl('http://localhost:8080/api/', '/patient/appointments'),
+    'http://localhost:8080/oauth2/authorization/google?redirect=%2Fpatient%2Fappointments',
+  );
+  assert.equal(
+    resolveOAuthLoginUrl('https://hms-api.onrender.com/api', '/patient?doctorId=1&mode=VIDEO'),
+    'https://hms-api.onrender.com/oauth2/authorization/google?redirect=%2Fpatient%3FdoctorId%3D1%26mode%3DVIDEO',
+  );
+  assert.equal(resolveOAuthLoginUrl('/api', ''), '/oauth2/authorization/google');
+  assert.equal(resolveOAuthLoginUrl('/api', '   '), '/oauth2/authorization/google');
+  assert.equal(resolveOAuthLoginUrl('/api', null), '/oauth2/authorization/google');
+});
+
 test('createApiClient preserves credentials, headers, and security options with resolved baseURL', () => {
   const customBaseUrl = 'https://api.hospital.example.com/api';
   const client = createApiClient(async (req) => ({ status: 200, data: req.baseURL }), customBaseUrl);

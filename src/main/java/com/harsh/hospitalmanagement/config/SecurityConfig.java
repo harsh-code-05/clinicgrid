@@ -4,6 +4,8 @@ import com.harsh.hospitalmanagement.service.CustomOidcUserService;
 import com.harsh.hospitalmanagement.service.CustomUserDetailsService;
 import com.harsh.hospitalmanagement.security.LocalAccount;
 import com.harsh.hospitalmanagement.security.LoginRateLimiter;
+import com.harsh.hospitalmanagement.security.OAuth2AuthenticationSuccessHandler;
+import com.harsh.hospitalmanagement.security.RedirectValidationUtils;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -25,6 +27,8 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
+import org.springframework.security.oauth2.client.web.OAuth2AuthorizationRequestRedirectFilter;
+import com.harsh.hospitalmanagement.security.StateBoundAuthorizationRequestRepository;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.AccessDeniedHandlerImpl;
 import org.springframework.security.web.authentication.AnonymousAuthenticationFilter;
@@ -232,16 +236,35 @@ public class SecurityConfig {
                                         securityContextRepository));
 
         if (clientRegistrationRepository != null) {
+            var oauth2SuccessHandler = new OAuth2AuthenticationSuccessHandler(targetUrl, browserRequestCache);
+            var authorizationRequestRepository = new StateBoundAuthorizationRequestRepository();
             http.oauth2Login(oauth2 ->
                     oauth2
                             .clientRegistrationRepository(clientRegistrationRepository)
                             .loginPage(targetUrl + "login")
+                            .authorizationEndpoint(authorization ->
+                                    authorization.authorizationRequestRepository(authorizationRequestRepository))
                             .userInfoEndpoint(userInfo ->
                                     userInfo
                                             .oidcUserService(
                                                     customOidcUserService))
-                            .defaultSuccessUrl(targetUrl, true)
-                            .failureUrl(targetUrl + "login?error=google"));
+                            .successHandler(oauth2SuccessHandler)
+                            .failureHandler((req, res, exc) -> {
+                                StateBoundAuthorizationRequestRepository.clearRedirectForState(req);
+                                SensitiveResponseHeaders.apply(res);
+                                res.sendRedirect(targetUrl + "login?error=google");
+                            }));
+
+            http.addFilterBefore(new OncePerRequestFilter() {
+                @Override
+                protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+                                                FilterChain filterChain) throws ServletException, IOException {
+                    if (request.getRequestURI() != null && request.getRequestURI().startsWith("/oauth2/authorization/")) {
+                        browserRequestCache.removeRequest(request, response);
+                    }
+                    filterChain.doFilter(request, response);
+                }
+            }, OAuth2AuthorizationRequestRedirectFilter.class);
         }
 
         http.authorizeHttpRequests(auth -> auth
