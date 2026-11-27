@@ -39,7 +39,7 @@ export default function InvoiceModal({ bill, onClose }) {
 
           <div className="invoice-brand-row">
             <div>
-              <h1 className="hospital-name">Hospital Management System</h1>
+              <h1 className="hospital-name">ClinicGrid</h1>
               <p className="hospital-tagline">Clinical Outpatient & Consultation Services</p>
             </div>
             <div className="invoice-meta-box">

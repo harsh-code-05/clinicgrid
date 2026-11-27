@@ -304,7 +304,7 @@ export default function AdminDashboard() {
     <div className="admin-dashboard">
       <header className="dashboard-header">
         <div className="dashboard-brand">
-          <h1>Hospital Management System</h1>
+          <h1>ClinicGrid</h1>
           <span className="brand-badge">Admin Portal</span>
         </div>
         <div className="dashboard-user-area">

@@ -169,7 +169,7 @@ export default function LoginPage() {
     return (
       <div className="login-page">
         <div className="login-card" style={{ textAlign: 'center' }}>
-          <p>Loading...</p>
+          <p>Loading ClinicGrid…</p>
         </div>
       </div>
     );
@@ -180,7 +180,7 @@ export default function LoginPage() {
       <div className="login-card">
         <div className="login-header">
           <h1>Sign In</h1>
-          <p>Access your Hospital Management account</p>
+          <p>Access your ClinicGrid account</p>
         </div>
 
         {registeredSuccess && (

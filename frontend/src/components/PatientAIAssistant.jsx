@@ -230,7 +230,7 @@ export default function PatientAIAssistant() {
       </aside>
       <div className="assistant-conversation">
         <header>
-          <div><h2>Patient AI Assistant</h2><p>General health education and HMS portal navigation.</p></div>
+          <div><h2>Patient AI Assistant</h2><p>General health education and ClinicGrid portal navigation.</p></div>
           {selected !== null && <button type="button" disabled={busy} onClick={deleteConversation}>Delete chat</button>}
         </header>
         <div className="assistant-safety-banner" role="note">

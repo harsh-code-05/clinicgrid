@@ -153,7 +153,7 @@ export default function DoctorRegisterPage() {
       <div className="register-card">
         <div className="register-header">
           <h1>Doctor Application</h1>
-          <p>Join our healthcare network and connect with patients across India</p>
+          <p>Join the ClinicGrid healthcare network and connect with patients across India</p>
         </div>
 
         <div className="register-role-tabs" role="tablist" aria-label="Account type">

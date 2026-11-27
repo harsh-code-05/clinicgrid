@@ -353,7 +353,7 @@ export default function DoctorDashboard() {
     <div className="doctor-dashboard">
       <header className="dashboard-header">
         <div className="dashboard-brand">
-          <h1>Hospital Management System</h1>
+          <h1>ClinicGrid</h1>
           <span className="brand-badge">Doctor Portal</span>
         </div>
         <div className="dashboard-user-area">

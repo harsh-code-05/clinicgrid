@@ -125,7 +125,7 @@ export default function PatientRegisterPage() {
       <div className="register-card">
         <div className="register-header">
           <h1>Create an Account</h1>
-          <p>Register as a patient to book appointments and consult doctors</p>
+          <p>Register as a patient on ClinicGrid to book appointments and consult doctors</p>
         </div>
 
         <div className="register-role-tabs" role="tablist" aria-label="Account type">

@@ -53,7 +53,7 @@ export default function HomePage() {
       <PublicHeader />
       <main>
         <section className="home-hero"><div className="hms-container home-hero__content">
-          <div className="home-hero__copy"><span className="eyebrow">HMS · HEALTHCARE DISCOVERY</span><h1>Find the right doctor.<br />Get the care you deserve.</h1><p>Discover verified doctors and trusted clinics across India.</p></div>
+          <div className="home-hero__copy"><span className="eyebrow">ClinicGrid · HEALTHCARE DISCOVERY</span><h1>Find the right doctor.<br />Get the care you deserve.</h1><p>Discover verified doctors and trusted clinics across India.</p></div>
           <img className="home-hero__image" src={heroImage} alt="Doctor speaking with a patient" />
           <div className="home-hero__search"><DiscoverySearchForm initialSearch={{ city: '', specializationId: '', mode: '' }} specializations={specializations} onSubmit={openDiscovery} /></div>
         </div></section>

@@ -7,9 +7,9 @@ import './PublicLayout.css';
 
 export function HmsLogo({ reversed = false }) {
   return (
-    <Link className={`hms-logo ${reversed ? 'hms-logo--reversed' : ''}`} to="/" aria-label="HMS home">
+    <Link className={`hms-logo ${reversed ? 'hms-logo--reversed' : ''}`} to="/" aria-label="ClinicGrid home">
       <span className="hms-logo__mark"><img src={logoMark} alt="" /></span>
-      <span className="hms-logo__words"><strong>HMS</strong><small>Healthcare discovery</small></span>
+      <span className="hms-logo__words"><strong>ClinicGrid</strong><small>Healthcare discovery</small></span>
     </Link>
   );
 }
@@ -106,7 +106,6 @@ export function PublicHeader() {
           )}
         </nav>
         <div className="public-header__actions">
-          <span className="public-location" aria-label="Current city">⌾ Kanpur</span>
           {loading ? (
             <span className="public-header__auth-loading" aria-busy="true" aria-label="Verifying session" />
           ) : user ? (
@@ -145,10 +144,10 @@ export function PublicFooter() {
     <footer className="public-footer">
       <div className="public-footer__top">
         <div><HmsLogo reversed /><p>Healthcare discovery for India.</p></div>
-        <div><strong>Explore</strong><Link to="/">About HMS</Link><Link to="/discover">Find Doctors</Link><Link to="/register/doctor">For Doctors</Link></div>
+        <div><strong>Explore</strong><Link to="/">About ClinicGrid</Link><Link to="/discover">Find Doctors</Link><Link to="/register/doctor">For Doctors</Link></div>
         <div><strong>Support</strong><span>Help and Support</span><span>Privacy Policy</span><span>Terms of Service</span></div>
       </div>
-      <div className="public-footer__bottom">HMS · Healthcare Discovery Platform</div>
+      <div className="public-footer__bottom">ClinicGrid · Healthcare Discovery Platform</div>
     </footer>
   );
 }

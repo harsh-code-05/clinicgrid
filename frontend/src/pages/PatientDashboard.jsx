@@ -572,7 +572,7 @@ export default function PatientDashboard() {
       {/* Top Header */}
       <header className="dashboard-header">
         <div className="dashboard-brand">
-          <h1>Hospital Management System</h1>
+          <h1>ClinicGrid</h1>
           <span className="brand-badge">Patient Portal</span>
         </div>
         <div className="dashboard-user-area">
