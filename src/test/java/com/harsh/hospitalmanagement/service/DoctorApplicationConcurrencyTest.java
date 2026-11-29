@@ -48,7 +48,7 @@ import static org.mockito.Mockito.doAnswer;
 @DataJpaTest(properties = "spring.jpa.hibernate.ddl-auto=create-drop", showSql = false)
 @AutoConfigureTestDatabase(connection = EmbeddedDatabaseConnection.H2,
         replace = AutoConfigureTestDatabase.Replace.ANY)
-@Import(DoctorApplicationService.class)
+@Import({DoctorApplicationService.class, LgdDistrictDirectory.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class DoctorApplicationConcurrencyTest {

@@ -25,6 +25,7 @@ BEGIN
         ('appointment_slots', 'retired', 'boolean', true),
         ('doctor_availability', 'consultation_mode', 'character varying(16)', true),
         ('doctor_locations', 'lgd_district_code', 'integer', false),
+        ('doctor_applications', 'practice_lgd_district_code', 'integer', false),
         ('doctor_verification_history', 'evidence_metadata', 'jsonb', false),
         ('doctor_verification_documents', 'id', 'uuid', true),
         ('doctor_verification_documents', 'storage_key', 'character varying(128)', true),
@@ -54,6 +55,7 @@ BEGIN
         ('doctor_availability', 'fk_doctor_availability_location', 'f'),
         ('appointments', 'fk_appointments_location', 'f'),
         ('doctor_locations', 'ck_doctor_locations_lgd_district_code', 'c'),
+        ('doctor_applications', 'ck_doctor_applications_practice_district_code', 'c'),
         ('doctor_verification_document_events', 'ck_doctor_verification_document_events_actor', 'c'),
         ('ai_chat_messages', 'uk_ai_chat_message_request_role', 'u')
     ) AS constraints(table_name, constraint_name, kind)

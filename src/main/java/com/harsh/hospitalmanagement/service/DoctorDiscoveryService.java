@@ -5,10 +5,12 @@ import com.harsh.hospitalmanagement.dto.DoctorDiscoveryResponse.ClinicLocationIn
 import com.harsh.hospitalmanagement.dto.DoctorDiscoveryResponse.SpecializationInfo;
 import com.harsh.hospitalmanagement.entity.Doctor;
 import com.harsh.hospitalmanagement.entity.DoctorLocation;
+import com.harsh.hospitalmanagement.enums.ApplicationStatus;
 import com.harsh.hospitalmanagement.enums.ConsultationMode;
 import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.VerificationStatus;
 import com.harsh.hospitalmanagement.exception.BadRequestException;
+import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorLocationRepository;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
@@ -25,6 +27,11 @@ import java.util.stream.Collectors;
 public class DoctorDiscoveryService {
 
     public static final int MAX_DISCOVERY_RESULTS = 50;
+    private static final String HAS_ACTIVE_CLINIC = "EXISTS (SELECT 1 FROM DoctorLocation l WHERE l.doctor = d "
+            + "AND l.active = true AND l.archived = false ";
+    private static final String HAS_REGISTERED_PRACTICE_DISTRICT =
+            "EXISTS (SELECT a.id FROM DoctorApplication a WHERE a.user = u AND a.status = :approved "
+                    + "AND a.practiceLgdDistrictCode = :districtCode) ";
 
     @PersistenceContext
     private EntityManager em;
@@ -55,40 +62,46 @@ public class DoctorDiscoveryService {
         }
 
         String normalizedCity = (city != null && !city.isBlank()) ? city.trim().toLowerCase(Locale.ROOT) : null;
+        Integer districtCode = location == null ? null : location.districtCode();
+        boolean useRegisteredPracticeDistrict = districtCode != null && consultationMode == ConsultationMode.VIDEO;
 
         StringBuilder jpql = new StringBuilder(
                 "SELECT DISTINCT d FROM Doctor d " +
                 "JOIN FETCH d.specialization s " +
                 "JOIN d.user u " +
                 "WHERE d.verificationStatus = :verifiedStatus " +
-                "AND u.role = :doctorRole "
+                "AND u.role = :doctorRole " +
+                "AND " + DoctorApplicationRepository.PUBLIC_DISCOVERY_APPROVAL
         );
 
         Map<String, Object> params = new HashMap<>();
         params.put("verifiedStatus", VerificationStatus.VERIFIED);
         params.put("doctorRole", Role.DOCTOR);
+        if (useRegisteredPracticeDistrict) {
+            params.put("approved", ApplicationStatus.APPROVED);
+        }
 
         if (specializationId != null) {
             jpql.append("AND s.id = :specializationId ");
             params.put("specializationId", specializationId);
         }
 
-        if (location != null || normalizedCity != null) {
-            jpql.append("AND EXISTS (SELECT 1 FROM DoctorLocation l WHERE l.doctor = d " +
-                    "AND l.active = true AND l.archived = false ");
-            if (location != null && location.districtCode() != null) {
-                jpql.append("AND l.lgdDistrictCode = :districtCode ");
-                params.put("districtCode", location.districtCode());
+        if (districtCode != null) {
+            if (useRegisteredPracticeDistrict) {
+                jpql.append("AND ").append(HAS_REGISTERED_PRACTICE_DISTRICT);
             } else {
-                jpql.append("AND LOWER(TRIM(l.city)) = :city ");
-                params.put("city", location == null ? normalizedCity : location.city());
-                if (location != null) {
-                    jpql.append("AND LOWER(TRIM(l.state)) IN :states ");
-                    params.put("states", location.states());
-                    if (location.locality() != null) {
-                        jpql.append("AND LOWER(TRIM(l.locality)) = :locality ");
-                        params.put("locality", location.locality());
-                    }
+                jpql.append("AND ").append(HAS_ACTIVE_CLINIC).append("AND l.lgdDistrictCode = :districtCode) ");
+            }
+            params.put("districtCode", districtCode);
+        } else if (location != null || normalizedCity != null) {
+            jpql.append("AND ").append(HAS_ACTIVE_CLINIC).append("AND LOWER(TRIM(l.city)) = :city ");
+            params.put("city", location == null ? normalizedCity : location.city());
+            if (location != null) {
+                jpql.append("AND LOWER(TRIM(l.state)) IN :states ");
+                params.put("states", location.states());
+                if (location.locality() != null) {
+                    jpql.append("AND LOWER(TRIM(l.locality)) = :locality ");
+                    params.put("locality", location.locality());
                 }
             }
             jpql.append(") ");
@@ -96,14 +109,12 @@ public class DoctorDiscoveryService {
 
         if (consultationMode == ConsultationMode.IN_CLINIC) {
             if (normalizedCity == null && location == null) {
-                jpql.append("AND EXISTS (SELECT 1 FROM DoctorLocation l WHERE l.doctor = d " +
-                        "AND l.active = true AND l.archived = false) ");
+                jpql.append("AND ").append(HAS_ACTIVE_CLINIC).append(") ");
             }
         } else if (consultationMode == ConsultationMode.VIDEO) {
             jpql.append("AND d.videoConsultationFee IS NOT NULL ");
         } else {
-            // mode is null or unspecified: doctor must offer at least one mode
-            jpql.append("AND (d.videoConsultationFee IS NOT NULL OR EXISTS (SELECT 1 FROM DoctorLocation l WHERE l.doctor = d AND l.active = true AND l.archived = false)) ");
+            jpql.append("AND (d.videoConsultationFee IS NOT NULL OR ").append(HAS_ACTIVE_CLINIC).append(")) ");
         }
 
         jpql.append("ORDER BY d.id ASC");
@@ -122,7 +133,8 @@ public class DoctorDiscoveryService {
                 .filter(clinic -> location == null || matchesLocation(clinic, location))
                 .collect(Collectors.groupingBy(l -> l.getDoctor().getId()));
 
-        return doctors.stream().filter(doc -> location == null || locationsByDoctor.containsKey(doc.getId())).map(doc -> {
+        return doctors.stream().filter(doc -> location == null || useRegisteredPracticeDistrict
+                || locationsByDoctor.containsKey(doc.getId())).map(doc -> {
             List<DoctorLocation> clinics = locationsByDoctor.getOrDefault(doc.getId(), List.of());
 
             List<ConsultationMode> modes = new ArrayList<>();

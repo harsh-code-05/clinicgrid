@@ -181,7 +181,7 @@ Describe "HMS Local Database Safety Scripts Regression Tests" {
         It "Validates exact-byte manifest successfully with -ValidateManifestOnly" {
             $res = Invoke-ScriptCapture -ScriptPath $migrateScript -ArgumentList @("-ValidateManifestOnly")
             $res.ExitCode | Should Be 0
-            $res.Output | Should Match "Validated the nine ordered migrations and all manifest SHA-256 checksums."
+            $res.Output | Should Match "Validated 10 ordered migrations and all manifest SHA-256 checksums."
         }
 
         It "Rejects file with CRLF line endings or byte tampering with SHA-256 mismatch" {
@@ -215,7 +215,7 @@ Describe "HMS Local Database Safety Scripts Regression Tests" {
             if (Test-Path -LiteralPath $targetJar) {
                 $res = Invoke-ScriptCapture -ScriptPath $jarVerifyScript -ArgumentList @("-JarPath", $targetJar)
                 $res.ExitCode | Should Be 0
-                $res.Output | Should Match "PASS: packaged manifest, digest SQL, 9 migration SQL and 3 verifier SQL resources verified"
+                $res.Output | Should Match "PASS: packaged manifest, digest SQL, 10 migration SQL and 3 verifier SQL resources verified"
             }
         }
     }

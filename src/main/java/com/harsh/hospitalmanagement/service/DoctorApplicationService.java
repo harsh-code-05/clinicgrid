@@ -31,19 +31,22 @@ public class DoctorApplicationService {
     private final DoctorRepository doctorRepository;
     private final SpecializationRepository specializationRepository;
     private final PasswordEncoder passwordEncoder;
+    private final LgdDistrictDirectory districts;
 
     public DoctorApplicationService(
             DoctorApplicationRepository doctorApplicationRepository,
             UserRepository userRepository,
             DoctorRepository doctorRepository,
             SpecializationRepository specializationRepository,
-            PasswordEncoder passwordEncoder) {
+            PasswordEncoder passwordEncoder,
+            LgdDistrictDirectory districts) {
 
         this.doctorApplicationRepository = doctorApplicationRepository;
         this.userRepository = userRepository;
         this.doctorRepository = doctorRepository;
         this.specializationRepository = specializationRepository;
         this.passwordEncoder = passwordEncoder;
+        this.districts = districts;
     }
 
     /**
@@ -59,6 +62,8 @@ public class DoctorApplicationService {
             throw new BadRequestException("Email already exists");
         }
 
+        int practiceDistrictCode = districts.requirePracticeDistrict(
+                request.getPracticeStateCode(), request.getPracticeDistrictCode());
         Specialization specialization = specializationRepository
                 .findById(request.getSpecializationId())
                 .orElseThrow(() -> new ResourceNotFoundException("Specialization not found"));
@@ -77,6 +82,7 @@ public class DoctorApplicationService {
         application.setLastName(request.getLastName());
         application.setQualification(request.getQualification());
         application.setExperience(request.getExperience());
+        application.setPracticeLgdDistrictCode(practiceDistrictCode);
         application.setStatus(ApplicationStatus.PENDING);
         application.setCreatedAt(LocalDateTime.now());
 
@@ -106,6 +112,8 @@ public class DoctorApplicationService {
             throw new BadRequestException("A doctor profile already exists for this user");
         }
 
+        int practiceDistrictCode = districts.requirePracticeDistrict(
+                request.getPracticeStateCode(), request.getPracticeDistrictCode());
         Specialization specialization = specializationRepository
                 .findById(request.getSpecializationId())
                 .orElseThrow(() -> new ResourceNotFoundException("Specialization not found"));
@@ -117,6 +125,7 @@ public class DoctorApplicationService {
         application.setLastName(request.getLastName());
         application.setQualification(request.getQualification());
         application.setExperience(request.getExperience());
+        application.setPracticeLgdDistrictCode(practiceDistrictCode);
         application.setStatus(ApplicationStatus.PENDING);
         application.setCreatedAt(LocalDateTime.now());
 

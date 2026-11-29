@@ -3,10 +3,12 @@ package com.harsh.hospitalmanagement.controller;
 import com.harsh.hospitalmanagement.dto.DoctorAvailabilityRequest;
 import com.harsh.hospitalmanagement.entity.AppointmentSlot;
 import com.harsh.hospitalmanagement.entity.Doctor;
+import com.harsh.hospitalmanagement.entity.DoctorApplication;
 import com.harsh.hospitalmanagement.entity.DoctorLocation;
 import com.harsh.hospitalmanagement.entity.Patient;
 import com.harsh.hospitalmanagement.entity.Specialization;
 import com.harsh.hospitalmanagement.entity.User;
+import com.harsh.hospitalmanagement.enums.ApplicationStatus;
 import com.harsh.hospitalmanagement.enums.AppointmentStatus;
 import com.harsh.hospitalmanagement.enums.AuditEventType;
 import com.harsh.hospitalmanagement.enums.ConsultationMode;
@@ -17,6 +19,7 @@ import com.harsh.hospitalmanagement.exception.ConflictException;
 import com.harsh.hospitalmanagement.repository.AppointmentRepository;
 import com.harsh.hospitalmanagement.repository.AppointmentSlotRepository;
 import com.harsh.hospitalmanagement.repository.AuditLogRepository;
+import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorLocationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
 import com.harsh.hospitalmanagement.repository.PatientRepository;
@@ -30,6 +33,7 @@ import com.harsh.hospitalmanagement.service.DoctorLocationService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -84,6 +88,7 @@ class DoctorLocationControllerTest {
     @Autowired private MockMvc mvc;
     @Autowired private UserRepository users;
     @Autowired private DoctorRepository doctors;
+    @Autowired private DoctorApplicationRepository applications;
     @Autowired private SpecializationRepository specializations;
     @Autowired private DoctorLocationRepository locations;
     @Autowired private PatientRepository patients;
@@ -204,6 +209,47 @@ class DoctorLocationControllerTest {
 
         assertThat(locations.findById(original.getId()).orElseThrow().getClinicName()).isEqualTo("Updated Clinic");
         assertThat(slots.findById(offer.getId()).orElseThrow().isRetired()).isTrue();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"PENDING, VERIFIED", "REJECTED, VERIFIED", "APPROVED, UNVERIFIED"})
+    void publicOffersHideDoctorsWhoLackApprovalOrVerification(ApplicationStatus status,
+                                                             VerificationStatus verification) throws Exception {
+        var offer = offers(null, ConsultationMode.VIDEO).getFirst();
+        saveApplication(status);
+        owner.setVerificationStatus(verification);
+        doctors.saveAndFlush(owner);
+
+        assertThat(slots.findDiscoverableOffers(owner.getId(), offer.getDate())).isEmpty();
+        mvc.perform(get("/api/v2/discovery/doctors/{doctorId}/slots", owner.getId())
+                        .param("date", offer.getDate().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(0));
+    }
+
+    @Test
+    void approvedVerifiedDoctorsPublishEligibleOffersAndPatientsCanBookThem() throws Exception {
+        saveApplication(ApplicationStatus.APPROVED);
+        var generated = offers(null, ConsultationMode.VIDEO);
+        var offer = generated.getFirst();
+
+        assertThat(slots.findDiscoverableOffers(owner.getId(), offer.getDate()))
+                .extracting(AppointmentSlot::getId).containsExactlyElementsOf(generated.stream().map(AppointmentSlot::getId).toList());
+        mvc.perform(get("/api/v2/discovery/doctors/{doctorId}/slots", owner.getId())
+                        .param("date", offer.getDate().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(generated.size()));
+
+        var patient = new Patient();
+        patient.setUser(user(Role.PATIENT));
+        patients.save(patient);
+        var booking = appointmentService.bookVersionedOffer(offer.getId(), offer.getDate(),
+                offer.getOfferVersion(), "Fixture booking", account(patient.getUser()));
+
+        assertThat(appointments.findById(booking.getId()).orElseThrow().getStatus())
+                .isEqualTo(AppointmentStatus.CONFIRMED);
+        assertThat(slots.findDiscoverableOffers(owner.getId(), offer.getDate()))
+                .extracting(AppointmentSlot::getId).doesNotContain(offer.getId());
     }
 
     @Test
@@ -386,6 +432,18 @@ class DoctorLocationControllerTest {
     void archiveRequiresClinicIdInPath() throws Exception {
         mvc.perform(delete(LOCATIONS, owner.getId()).session(ownerSession).with(csrf()))
                 .andExpect(status().isMethodNotAllowed());
+    }
+
+    private void saveApplication(ApplicationStatus status) {
+        var application = new DoctorApplication();
+        application.setUser(owner.getUser());
+        application.setSpecialization(owner.getSpecialization());
+        application.setFirstName("Practice");
+        application.setLastName("Fixture");
+        application.setQualification("MBBS");
+        application.setExperience(5);
+        application.setStatus(status);
+        applications.saveAndFlush(application);
     }
 
     private Doctor doctor() {

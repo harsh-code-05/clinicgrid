@@ -31,4 +31,12 @@ public class DoctorRegisterRequest {
     @NotNull(message = "Experience is required")
     @PositiveOrZero(message = "Experience cannot be negative")
     private Integer experience;
+
+    @NotNull(message = "Practice state is required")
+    @Positive(message = "Select a valid practice state")
+    private Integer practiceStateCode;
+
+    @NotNull(message = "Practice district is required")
+    @Positive(message = "Select a valid practice district")
+    private Integer practiceDistrictCode;
 }

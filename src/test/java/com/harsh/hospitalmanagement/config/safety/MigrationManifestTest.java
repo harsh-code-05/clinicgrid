@@ -24,7 +24,8 @@ class MigrationManifestTest {
     void manifestContainsTheCanonicalOrderAndMatchingChecksums() throws Exception {
         Path root = Path.of("").toAbsolutePath();
         String manifest = Files.readString(root.resolve("database/migration-manifest.json"));
-        String[] ids = {"BASELINE", "SCH-02", "DISCO-01", "DISCO-02", "DOC-01", "AI-01", "AI-02", "APPT-CANCEL-01", "BILL-01"};
+        String[] ids = {"BASELINE", "SCH-02", "DISCO-01", "DISCO-02", "DOC-01", "AI-01", "AI-02",
+                "APPT-CANCEL-01", "BILL-01", "DISCO-03"};
         Matcher matcher = ENTRY.matcher(manifest);
         int index = 0;
         while (matcher.find()) {

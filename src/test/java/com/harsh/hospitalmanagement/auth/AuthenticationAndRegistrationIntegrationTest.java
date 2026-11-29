@@ -9,8 +9,10 @@ import com.harsh.hospitalmanagement.entity.Patient;
 import com.harsh.hospitalmanagement.entity.Specialization;
 import com.harsh.hospitalmanagement.entity.User;
 import com.harsh.hospitalmanagement.enums.Role;
+import com.harsh.hospitalmanagement.enums.ApplicationStatus;
 import com.harsh.hospitalmanagement.enums.VerificationStatus;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
+import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.PatientRepository;
 import com.harsh.hospitalmanagement.repository.SpecializationRepository;
 import com.harsh.hospitalmanagement.repository.UserRepository;
@@ -53,6 +55,9 @@ public class AuthenticationAndRegistrationIntegrationTest {
 
     @Autowired
     private DoctorRepository doctorRepository;
+
+    @Autowired
+    private DoctorApplicationRepository doctorApplications;
 
     @Autowired
     private SpecializationRepository specializationRepository;
@@ -228,6 +233,8 @@ public class AuthenticationAndRegistrationIntegrationTest {
         docReq.setSpecializationId(specializationId);
         docReq.setQualification("MBBS, MD");
         docReq.setExperience(10);
+        docReq.setPracticeStateCode(9);
+        docReq.setPracticeDistrictCode(157);
 
         HttpResponse<String> regResp = client.send(HttpRequest.newBuilder()
                 .uri(URI.create(url("/api/auth/register/doctor")))
@@ -249,6 +256,9 @@ public class AuthenticationAndRegistrationIntegrationTest {
         Doctor doc = doctorRepository.findByUser_Id(docUser.getId()).orElse(null);
         assertThat(doc).isNotNull();
         assertThat(doc.getVerificationStatus()).isEqualTo(VerificationStatus.UNVERIFIED);
+        var application = doctorApplications.findByUser_Id(docUser.getId()).orElseThrow();
+        assertThat(application.getPracticeLgdDistrictCode()).isEqualTo(157);
+        assertThat(application.getStatus()).isEqualTo(ApplicationStatus.PENDING);
 
         // Doctor logs in successfully
         String loginCsrf = getCsrfToken(client);
@@ -294,6 +304,8 @@ public class AuthenticationAndRegistrationIntegrationTest {
         docReq.setSpecializationId(specializationId);
         docReq.setQualification("MD");
         docReq.setExperience(15);
+        docReq.setPracticeStateCode(9);
+        docReq.setPracticeDistrictCode(156);
 
         CookieManager clientCookie = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
         HttpClient client = HttpClient.newBuilder().cookieHandler(clientCookie).build();

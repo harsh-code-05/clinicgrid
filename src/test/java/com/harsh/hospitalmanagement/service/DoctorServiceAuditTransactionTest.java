@@ -40,7 +40,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
         "spring.sql.init.mode=never"
 }, showSql = false)
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
-@Import({PostgresTestTarget.TestDataSourceConfiguration.class, DoctorService.class, AuditLogService.class})
+@Import({PostgresTestTarget.TestDataSourceConfiguration.class, DoctorService.class, AuditLogService.class,
+        LgdDistrictDirectory.class})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 // Let the service proxy own the transaction so assertions see committed database state.
 @Transactional(propagation = Propagation.NOT_SUPPORTED)

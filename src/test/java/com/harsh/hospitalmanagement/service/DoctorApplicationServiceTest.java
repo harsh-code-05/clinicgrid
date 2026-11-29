@@ -61,7 +61,8 @@ class DoctorApplicationServiceTest {
                 userRepository,
                 doctorRepository,
                 specializationRepository,
-                passwordEncoder
+                passwordEncoder,
+                new LgdDistrictDirectory()
         );
     }
 
@@ -80,6 +81,8 @@ class DoctorApplicationServiceTest {
         request.setSpecializationId(1L);
         request.setQualification("MBBS");
         request.setExperience(5);
+        request.setPracticeStateCode(9);
+        request.setPracticeDistrictCode(157);
 
         Specialization specialization = new Specialization();
         specialization.setId(1L);
@@ -111,6 +114,7 @@ class DoctorApplicationServiceTest {
         assertThat(result.getLastName()).isEqualTo("Smith");
         assertThat(result.getQualification()).isEqualTo("MBBS");
         assertThat(result.getExperience()).isEqualTo(5);
+        assertThat(result.getPracticeLgdDistrictCode()).isEqualTo(157);
         assertThat(result.getSpecialization()).isEqualTo(specialization);
         assertThat(result.getCreatedAt()).isNotNull();
     }
@@ -139,6 +143,8 @@ class DoctorApplicationServiceTest {
         request.setEmail("new@example.com");
         request.setPassword("password123");
         request.setSpecializationId(99L);
+        request.setPracticeStateCode(9);
+        request.setPracticeDistrictCode(157);
 
         when(userRepository.existsByEmail("new@example.com")).thenReturn(false);
         when(specializationRepository.findById(99L)).thenReturn(Optional.empty());
@@ -173,6 +179,8 @@ class DoctorApplicationServiceTest {
         request.setSpecializationId(1L);
         request.setQualification("MD");
         request.setExperience(3);
+        request.setPracticeStateCode(9);
+        request.setPracticeDistrictCode(156);
 
         when(userRepository.findById(account("patient@example.com").id())).thenReturn(Optional.of(patient));
         when(doctorApplicationRepository.existsByUser_IdAndStatus(1L, ApplicationStatus.PENDING)).thenReturn(false);
@@ -185,6 +193,7 @@ class DoctorApplicationServiceTest {
         assertThat(result.getStatus()).isEqualTo(ApplicationStatus.PENDING);
         assertThat(result.getFirstName()).isEqualTo("Bob");
         assertThat(result.getUser()).isEqualTo(patient);
+        assertThat(result.getPracticeLgdDistrictCode()).isEqualTo(156);
     }
 
     @Test

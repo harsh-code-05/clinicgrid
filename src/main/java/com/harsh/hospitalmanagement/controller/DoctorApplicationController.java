@@ -155,6 +155,7 @@ public class DoctorApplicationController {
         response.setLastName(application.getLastName());
         response.setQualification(application.getQualification());
         response.setExperience(application.getExperience());
+        response.setPracticeDistrictCode(application.getPracticeLgdDistrictCode());
         response.setUser(userResponse);
         response.setSpecialization(specializationResponse);
 

@@ -17,7 +17,6 @@ import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
 import com.harsh.hospitalmanagement.repository.SpecializationRepository;
 import com.harsh.hospitalmanagement.repository.UserRepository;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -27,6 +26,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 
 @Service
 public class DoctorService {
@@ -37,31 +37,24 @@ public class DoctorService {
     private final AuditLogService auditLogService;
     private final PasswordEncoder passwordEncoder;
     private final DoctorApplicationRepository doctorApplicationRepository;
+    private final LgdDistrictDirectory districts;
 
-    public DoctorService(
-            DoctorRepository doctorRepository,
-            UserRepository userRepository,
-            SpecializationRepository specializationRepository,
-            AuditLogService auditLogService) {
-        this(doctorRepository, userRepository, specializationRepository, auditLogService,
-                new BCryptPasswordEncoder(), null);
-    }
-
-    @Autowired
     public DoctorService(
             DoctorRepository doctorRepository,
             UserRepository userRepository,
             SpecializationRepository specializationRepository,
             AuditLogService auditLogService,
-            @Autowired(required = false) PasswordEncoder passwordEncoder,
-            @Autowired(required = false) DoctorApplicationRepository doctorApplicationRepository) {
+            Optional<PasswordEncoder> passwordEncoder,
+            DoctorApplicationRepository doctorApplicationRepository,
+            LgdDistrictDirectory districts) {
 
         this.doctorRepository = doctorRepository;
         this.userRepository = userRepository;
         this.specializationRepository = specializationRepository;
         this.auditLogService = auditLogService;
-        this.passwordEncoder = passwordEncoder != null ? passwordEncoder : new BCryptPasswordEncoder();
+        this.passwordEncoder = passwordEncoder.orElseGet(BCryptPasswordEncoder::new);
         this.doctorApplicationRepository = doctorApplicationRepository;
+        this.districts = districts;
     }
 
     public List<Doctor> getAllDoctors() {
@@ -84,6 +77,8 @@ public class DoctorService {
             throw new BadRequestException("Email already exists");
         }
 
+        int practiceDistrictCode = districts.requirePracticeDistrict(
+                request.getPracticeStateCode(), request.getPracticeDistrictCode());
         Specialization specialization = specializationRepository.findById(request.getSpecializationId())
                 .orElseThrow(() -> new ResourceNotFoundException("Specialization not found"));
 
@@ -103,18 +98,17 @@ public class DoctorService {
         doctor.setVerificationStatus(VerificationStatus.UNVERIFIED);
         Doctor savedDoctor = doctorRepository.save(doctor);
 
-        if (doctorApplicationRepository != null) {
-            DoctorApplication app = new DoctorApplication();
-            app.setUser(savedUser);
-            app.setSpecialization(specialization);
-            app.setFirstName(doctor.getFirstName());
-            app.setLastName(doctor.getLastName());
-            app.setQualification(doctor.getQualification());
-            app.setExperience(doctor.getExperience());
-            app.setStatus(ApplicationStatus.PENDING);
-            app.setCreatedAt(LocalDateTime.now());
-            doctorApplicationRepository.save(app);
-        }
+        DoctorApplication app = new DoctorApplication();
+        app.setUser(savedUser);
+        app.setSpecialization(specialization);
+        app.setFirstName(doctor.getFirstName());
+        app.setLastName(doctor.getLastName());
+        app.setQualification(doctor.getQualification());
+        app.setExperience(doctor.getExperience());
+        app.setPracticeLgdDistrictCode(practiceDistrictCode);
+        app.setStatus(ApplicationStatus.PENDING);
+        app.setCreatedAt(LocalDateTime.now());
+        doctorApplicationRepository.save(app);
 
         auditLogService.logEvent(
                 AuditEventType.ADMIN_CREATED_DOCTOR,

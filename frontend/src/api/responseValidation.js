@@ -25,6 +25,15 @@ export function requireJsonResponse(response, matches) {
   return response.data;
 }
 
+export function requirePracticeDistrictDirectory(response) {
+  const isOption = (option) => isObject(option) && isApiId(option.code) && isText(option.name);
+  return requireJsonResponse(response, (data) =>
+    Array.isArray(data) && data.length > 0 && data.every((state) =>
+      isOption(state) && Array.isArray(state.districts) && state.districts.length > 0
+      && state.districts.every(isOption)),
+  );
+}
+
 export const CANCELLATION_ROLES = ['PATIENT', 'DOCTOR', 'ADMIN'];
 export const CANCELLATION_SLOT_OUTCOMES = ['RELEASED', 'WITHHELD', 'RETAINED_UNAVAILABLE', 'OVERLAP'];
 

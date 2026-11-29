@@ -76,7 +76,8 @@ $expected = @(
     @{ id = 'AI-01';     path = 'database/ai-01-patient-assistant.sql'; verifier = $null },
     @{ id = 'AI-02';     path = 'database/ai-02-cloudflare-source.sql'; verifier = 'database/ai-02-verify.sql' },
     @{ id = 'APPT-CANCEL-01'; path = 'database/appt-cancel-01-workflow.sql'; verifier = 'database/appt-cancel-01-verify.sql' },
-    @{ id = 'BILL-01';   path = 'database/bill-01-schema.sql'; verifier = 'database/bill-01-verify.sql' }
+    @{ id = 'BILL-01';   path = 'database/bill-01-schema.sql'; verifier = 'database/bill-01-verify.sql' },
+    @{ id = 'DISCO-03';  path = 'database/disco-03-doctor-practice-district.sql'; verifier = $null }
 )
 
 $manifest = Get-Content -LiteralPath (Join-Path $repoRoot 'database/migration-manifest.json') -Raw | ConvertFrom-Json
@@ -102,7 +103,7 @@ $steps = for ($i = 0; $i -lt $expected.Count; $i++) {
     [pscustomobject]@{ Version = $entry.version; Id = $entry.id; Sha256 = $entry.sha256; Body = $body; Verify = $verify }
 }
 if ($ValidateManifestOnly) {
-    Write-Output 'Validated the nine ordered migrations and all manifest SHA-256 checksums.'
+    Write-Output "Validated $($steps.Count) ordered migrations and all manifest SHA-256 checksums."
     exit 0
 }
 

@@ -28,12 +28,13 @@ class ReleaseAttestationPostgresPoolingTest {
     private static final String ADMIN = "hms_attestation_admin";
     private static final String RUNTIME = "hms_attestation_runtime";
     private static final Pattern MIGRATION = Pattern.compile("""
-            "version"\\s*:\\s*(\\d+),\\s*"id"\\s*:\\s*"([^"]+)",\\s*"path"\\s*:\\s*"[^"]+",\\s*"sha256"\\s*:\\s*"([0-9a-f]{64})"
+            "version"\\s*:\\s*(\\d+),\\s*"id"\\s*:\\s*"([^"]+)",\\s*"path"\\s*:\\s*"([^"]+)",\\s*"sha256"\\s*:\\s*"([0-9a-f]{64})"
             """.strip());
 
     private static String url;
     private static String oid;
     private static String digestQuery;
+    private static String versionNineDigest;
     private static String expectedDigest;
 
     @BeforeAll
@@ -58,18 +59,37 @@ class ReleaseAttestationPostgresPoolingTest {
             createAttestedCatalog(admin);
             admin.execute("CREATE TEMP TABLE hms_attestation_legacy_marker (id integer)");
             admin.execute(reviewedSql);
-            expectedDigest = admin.queryForObject("SELECT pg_temp.hms_catalog_digest()", String.class);
-            assertThat(expectedDigest).matches("[0-9a-f]{64}");
-            populateLedger(admin, resource("database/migration-manifest.json"));
+            applyMigrationsAndRecordDigests(admin, resource("database/migration-manifest.json"));
         }
     }
 
     @Test
-    void executesCanonicalDigestWithSameResultAsMigrationHelper() {
+    void attestsVersionTenAfterCanonicalDisco03Upgrade() {
         try (HikariDataSource pool = runtimePool()) {
             JdbcTemplate runtime = new JdbcTemplate(pool);
+            assertThat(runtime.queryForList("""
+                    SELECT catalog_sha256 FROM hms_migration.migration_ledger
+                    WHERE version IN (9, 10) ORDER BY version
+                    """, String.class)).containsExactly(versionNineDigest, expectedDigest);
+            assertThat(versionNineDigest).isNotEqualTo(expectedDigest);
             assertThat(ReleaseAttestationGate.calculateCatalogDigest(runtime, digestQuery)).isEqualTo(expectedDigest);
             new ReleaseAttestationGate(runtime, oid).verifyBeforeWebServerStartup();
+        }
+    }
+
+    @Test
+    void versionTenWithVersionNineDigestFailsClosed() throws SQLException {
+        try (Connection connection = DriverManager.getConnection(url, ADMIN, "");
+             HikariDataSource pool = runtimePool()) {
+            JdbcTemplate admin = pinned(connection);
+            admin.update("UPDATE hms_migration.migration_ledger SET catalog_sha256 = ? WHERE version = 10",
+                    versionNineDigest);
+            try {
+                assertStartupBlocked(new JdbcTemplate(pool), oid);
+            } finally {
+                admin.update("UPDATE hms_migration.migration_ledger SET catalog_sha256 = ? WHERE version = 10",
+                        expectedDigest);
+            }
         }
     }
 
@@ -143,10 +163,10 @@ class ReleaseAttestationPostgresPoolingTest {
             JdbcTemplate admin = pinned(connection);
             admin.execute("ALTER TABLE hms_migration.migration_ledger ALTER COLUMN catalog_sha256 DROP NOT NULL");
             try {
-                admin.update("UPDATE hms_migration.migration_ledger SET catalog_sha256 = NULL WHERE version = 9");
+                admin.update("UPDATE hms_migration.migration_ledger SET catalog_sha256 = NULL WHERE version = 10");
                 assertStartupBlocked(new JdbcTemplate(pool), oid);
             } finally {
-                admin.update("UPDATE hms_migration.migration_ledger SET catalog_sha256 = ? WHERE version = 9", expectedDigest);
+                admin.update("UPDATE hms_migration.migration_ledger SET catalog_sha256 = ? WHERE version = 10", expectedDigest);
                 admin.execute("ALTER TABLE hms_migration.migration_ledger ALTER COLUMN catalog_sha256 SET NOT NULL");
             }
         }
@@ -272,17 +292,30 @@ class ReleaseAttestationPostgresPoolingTest {
                 """);
     }
 
-    private static void populateLedger(JdbcTemplate admin, String manifest) {
+    private static void applyMigrationsAndRecordDigests(JdbcTemplate admin, String manifest) throws IOException {
+        admin.queryForObject("SELECT set_config('hms.migration_target', current_database(), false)", String.class);
         var migrations = MIGRATION.matcher(manifest);
         int count = 0;
         while (migrations.find()) {
+            int version = Integer.parseInt(migrations.group(1));
+            assertThat(version).isEqualTo(++count);
+            String checksum = migrations.group(4);
+            byte[] sql = ReleaseAttestationGate.validatePackagedResource(
+                    migrations.group(3), checksum, ReleaseAttestationPostgresPoolingTest.class.getClassLoader());
+            admin.execute(new String(sql, StandardCharsets.UTF_8));
+            String digest = admin.queryForObject("SELECT pg_temp.hms_catalog_digest()", String.class);
+            assertThat(digest).matches("[0-9a-f]{64}");
             admin.update("""
                     INSERT INTO hms_migration.migration_ledger (version, migration_id, sha256, catalog_sha256)
                     VALUES (?, ?, ?, ?)
-                    """, Integer.parseInt(migrations.group(1)), migrations.group(2), migrations.group(3), expectedDigest);
-            count++;
+                    """, version, migrations.group(2), checksum, digest);
+            if (version == 9) {
+                versionNineDigest = digest;
+            } else if (version == 10) {
+                expectedDigest = digest;
+            }
         }
-        assertThat(count).isEqualTo(9);
+        assertThat(count).isEqualTo(10);
     }
 
     private static void assertStartupBlocked(JdbcTemplate runtime, String expectedOid) {

@@ -1,4 +1,4 @@
-﻿# ==============================================================================
+# ==============================================================================
 # HMS Phase 2B — Neon Production Database Migration Script
 # Applies the reviewed canonical HMS schema to an explicitly confirmed Neon PostgreSQL target.
 # ==============================================================================
@@ -35,6 +35,11 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Apply')]
     [Parameter(ParameterSetName = 'Validate')]
     [string]$ApplicationUser,
+
+    [Parameter(ParameterSetName = 'Apply')]
+    [Parameter(ParameterSetName = 'Validate')]
+    [ValidateRange(2, 2147483647)]
+    [int]$OnlyVersion,
 
     [Parameter(ParameterSetName = 'Apply')]
     [Parameter(ParameterSetName = 'Validate')]
@@ -145,7 +150,8 @@ $expectedMigrations = @(
     @{ id = 'AI-01';           path = 'database/ai-01-patient-assistant.sql'; verifier = $null },
     @{ id = 'AI-02';           path = 'database/ai-02-cloudflare-source.sql'; verifier = 'database/ai-02-verify.sql' },
     @{ id = 'APPT-CANCEL-01';  path = 'database/appt-cancel-01-workflow.sql'; verifier = 'database/appt-cancel-01-verify.sql' },
-    @{ id = 'BILL-01';         path = 'database/bill-01-schema.sql'; verifier = 'database/bill-01-verify.sql' }
+    @{ id = 'BILL-01';         path = 'database/bill-01-schema.sql'; verifier = 'database/bill-01-verify.sql' },
+    @{ id = 'DISCO-03';        path = 'database/disco-03-doctor-practice-district.sql'; verifier = $null }
 )
 
 $manifestPath = Join-Path $repoRoot 'database/migration-manifest.json'
@@ -176,7 +182,10 @@ $steps = for ($i = 0; $i -lt $expectedMigrations.Count; $i++) {
     [pscustomobject]@{ Version = $entry.version; Id = $entry.id; Sha256 = $entry.sha256; Body = $body; Verify = $verify }
 }
 
-Write-Output "Successfully verified 9 canonical migrations and SHA-256 byte checksums against manifest."
+if ($OnlyVersion -and $OnlyVersion -ne $steps[-1].Version) {
+    throw 'OnlyVersion must select the final migration in the canonical manifest.'
+}
+Write-Output "Successfully verified $($steps.Count) canonical migrations and SHA-256 byte checksums against manifest."
 
 if ($ValidateOnly) {
     Write-Output "Validation passed. Preflight checks and manifest integrity confirmed."
@@ -194,6 +203,7 @@ if ([string]::IsNullOrWhiteSpace($password)) {
 # -----------------------------------------------------------------------------
 # 4. Construct SQL Payload with Preflight, Advisory Lock, Ledger, and Grant Checks
 # -----------------------------------------------------------------------------
+$managedNeonHost = if ($DbHost -cmatch '\.neon\.tech\z') { 'true' } else { 'false' }
 $targetPreflight = @'
 SET search_path TO pg_catalog, public;
 SET lock_timeout TO '10s';
@@ -210,10 +220,11 @@ BEGIN
         RAISE EXCEPTION 'Connected database identity, role, encoding, or PostgreSQL version (< 18.1) differs from confirmed Neon target';
     END IF;
 
-    -- Enforce non-loopback TLS connection
+    -- Neon can terminate TLS before the PostgreSQL backend. libpq still enforces verify-full.
     IF coalesce(inet_server_addr() << '127.0.0.0/8'::inet, false)
        OR coalesce(inet_server_addr() = '::1'::inet, false)
-       OR NOT coalesce((SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()), false) THEN
+       OR NOT (coalesce((SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()), false)
+               OR ({4} AND nullif(current_setting('neon.project_id', true), '') IS NOT NULL)) THEN
         RAISE EXCEPTION 'Neon deployment requires a verified TLS connection to a non-loopback host';
     END IF;
 
@@ -235,7 +246,7 @@ CREATE TEMP TABLE hms_expected_migration (
     migration_id text NOT NULL,
     sha256 text NOT NULL
 );
-'@ -f $DatabaseName, $ExpectedDatabaseOid, $MigrationUser, $ApplicationUser
+'@ -f $DatabaseName, $ExpectedDatabaseOid, $MigrationUser, $ApplicationUser, $managedNeonHost
 
 $preflight = @'
 DO $preflight$
@@ -337,13 +348,31 @@ foreach ($step in $steps) {
     [void]$payload.AppendLine("INSERT INTO pg_temp.hms_expected_migration VALUES ($($step.Version), '$($step.Id)', '$($step.Sha256)');")
 }
 [void]$payload.AppendLine($preflight)
-[void]$payload.AppendLine('BEGIN;')
-[void]$payload.AppendLine('\if :hms_bootstrap')
-[void]$payload.AppendLine($metadata)
-[void]$payload.AppendLine('\endif')
+if ($OnlyVersion) {
+    [void]$payload.AppendLine(@'
+DO $single_migration$
+BEGIN
+    IF to_regclass('hms_migration.migration_ledger') IS NULL THEN
+        RAISE EXCEPTION 'Single-migration execution requires an attested deployment database';
+    END IF;
+    IF (SELECT count(*) FROM hms_migration.migration_ledger) NOT IN ({0} - 1, {0}) THEN
+        RAISE EXCEPTION 'Single-migration execution requires exactly the preceding canonical versions';
+    END IF;
+END;
+$single_migration$;
+'@ -f $OnlyVersion)
+    $applySteps = @($steps[-1])
+} else {
+    [void]$payload.AppendLine('BEGIN;')
+    [void]$payload.AppendLine('\if :hms_bootstrap')
+    [void]$payload.AppendLine($metadata)
+    [void]$payload.AppendLine('\endif')
+    $applySteps = $steps
+}
 
-foreach ($step in $steps) {
+foreach ($step in $applySteps) {
     if ($step.Version -ne 1) { [void]$payload.AppendLine('BEGIN;') }
+    if ($OnlyVersion) { [void]$payload.AppendLine("SET LOCAL lock_timeout TO '2s';") }
     [void]$payload.AppendLine("SELECT NOT EXISTS (SELECT 1 FROM hms_migration.migration_ledger WHERE version = $($step.Version)) AS hms_apply \gset")
     [void]$payload.AppendLine('\if :hms_apply')
     [void]$payload.AppendLine("\echo Applying $($step.Id)")
@@ -362,10 +391,11 @@ foreach ($step in $steps) {
 foreach ($step in $steps) { [void]$payload.AppendLine($step.Verify) }
 [void]$payload.AppendLine('COMMIT;')
 
-# Apply runtime role privileges
-[void]$payload.AppendLine('BEGIN;')
-[void]$payload.AppendLine($runtimeRoleGrants)
-[void]$payload.AppendLine('COMMIT;')
+if (!$OnlyVersion) {
+    [void]$payload.AppendLine('BEGIN;')
+    [void]$payload.AppendLine($runtimeRoleGrants)
+    [void]$payload.AppendLine('COMMIT;')
+}
 
 [void]$payload.AppendLine('\echo HMS Neon deployment migration and release verification complete.')
 
@@ -396,7 +426,14 @@ $start.EnvironmentVariables['PGCONNECT_TIMEOUT'] = '15'
 $start.EnvironmentVariables['PGGSSENCMODE'] = 'disable'
 $start.EnvironmentVariables['PGCLIENTENCODING'] = 'UTF8'
 $start.EnvironmentVariables['PGSSLMODE'] = 'verify-full'
-$start.EnvironmentVariables['PGSSLROOTCERT'] = 'system'
+if ($env:HMS_NEON_CA_FILE) {
+    if (-not (Test-Path -LiteralPath $env:HMS_NEON_CA_FILE -PathType Leaf)) {
+        throw "Configured HMS_NEON_CA_FILE does not point to a regular file."
+    }
+    $start.EnvironmentVariables['PGSSLROOTCERT'] = $env:HMS_NEON_CA_FILE
+} else {
+    $start.EnvironmentVariables['PGSSLROOTCERT'] = 'system'
+}
 
 $process = [Diagnostics.Process]::Start($start)
 try {

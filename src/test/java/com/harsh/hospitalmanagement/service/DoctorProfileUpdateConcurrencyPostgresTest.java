@@ -81,7 +81,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 @DataJpaTest(properties = "spring.sql.init.mode=never", showSql = false)
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @Import({PostgresTestTarget.TestDataSourceConfiguration.class, DoctorService.class, AuditLogService.class, DoctorManagementAccess.class,
-        DoctorVerificationService.class, DoctorVerificationDocumentService.class,
+        DoctorVerificationService.class, DoctorVerificationDocumentService.class, LgdDistrictDirectory.class,
         DoctorProfileUpdateConcurrencyPostgresTest.StorageTestConfig.class})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Transactional(propagation = Propagation.NOT_SUPPORTED)

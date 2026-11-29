@@ -59,10 +59,11 @@ class PostgresTestTargetTest {
         when(attestation.getString(1)).thenReturn(DATABASE);
         when(attestation.getLong(2)).thenReturn(OID);
         when(attestation.getString(3)).thenReturn("DISPOSABLE_TEST");
-        when(ledger.next()).thenReturn(true, true, true, true, true, true, true, true, true, false);
-        when(ledger.getInt(1)).thenReturn(1, 2, 3, 4, 5, 6, 7, 8, 9);
+        when(ledger.next()).thenReturn(true, true, true, true, true, true, true, true, true, true, false);
+        when(ledger.getInt(1)).thenReturn(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
         when(ledger.getString(2)).thenReturn(
-                "BASELINE", "SCH-02", "DISCO-01", "DISCO-02", "DOC-01", "AI-01", "AI-02", "APPT-CANCEL-01", "BILL-01");
+                "BASELINE", "SCH-02", "DISCO-01", "DISCO-02", "DOC-01", "AI-01", "AI-02", "APPT-CANCEL-01",
+                "BILL-01", "DISCO-03");
         when(ledger.getString(3)).thenReturn("a".repeat(64));
         when(ledger.getString(4)).thenReturn("b".repeat(64));
         when(ledger.getBoolean(5)).thenReturn(true);

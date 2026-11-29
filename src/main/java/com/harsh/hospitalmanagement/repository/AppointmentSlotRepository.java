@@ -55,6 +55,8 @@ public interface AppointmentSlotRepository
             )
             """;
 
+    String PUBLIC_DISCOVERY_TERMS = DISCOVERY_TERMS + " AND " + DoctorApplicationRepository.PUBLIC_DISCOVERY_APPROVAL;
+
     @Query("SELECT s FROM AppointmentSlot s JOIN s.availability a WHERE s.doctor.id = :doctorId "
             + "AND s.offerVersion IS NULL AND " + BOOKABLE + NO_CONFIRMED_OVERLAP)
     List<AppointmentSlot> findBookableByDoctor(@Param("doctorId") Long doctorId);
@@ -64,7 +66,7 @@ public interface AppointmentSlotRepository
     List<AppointmentSlot> findBookableByDoctorAndDate(@Param("doctorId") Long doctorId, @Param("date") LocalDate date);
 
     @Query("SELECT s" + DISCOVERY_JOINS + "s.doctor.id = :doctorId AND s.date = :date AND "
-            + BOOKABLE + DISCOVERY_TERMS + NO_CONFIRMED_OVERLAP + " ORDER BY s.startTime, s.id")
+            + BOOKABLE + PUBLIC_DISCOVERY_TERMS + NO_CONFIRMED_OVERLAP + " ORDER BY s.startTime, s.id")
     List<AppointmentSlot> findDiscoverableOffers(@Param("doctorId") Long doctorId, @Param("date") LocalDate date);
 
     @Query("SELECT COUNT(s) > 0" + DISCOVERY_JOINS + "s.id = :id AND " + BOOKABLE + DISCOVERY_TERMS)

@@ -199,7 +199,7 @@ Describe "HMS Neon Deployment Script Preflight Safety Tests" {
                 "-DbHost", "ep-weathered-wind-12345.us-east-2.aws.neon.tech"
             )
             $res.ExitCode | Should Be 0
-            $res.Output | Should Match "Successfully verified 9 canonical migrations and SHA-256 byte checksums against manifest"
+            $res.Output | Should Match "Successfully verified 10 canonical migrations and SHA-256 byte checksums against manifest"
             $res.Output | Should Match "Validation passed"
         }
     }

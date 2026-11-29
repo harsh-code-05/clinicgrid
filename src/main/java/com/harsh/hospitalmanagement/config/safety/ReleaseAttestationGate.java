@@ -65,16 +65,15 @@ public final class ReleaseAttestationGate {
             }
 
             AttestationManifest manifest = loadManifest();
-            List<Migration> recorded = jdbc.query("""
-                    SELECT version, migration_id, sha256
+            List<LedgerEntry> recorded = jdbc.query("""
+                    SELECT version, migration_id, sha256, catalog_sha256
                     FROM hms_migration.migration_ledger ORDER BY version
-                    """, (rs, row) -> new Migration(rs.getInt(1), rs.getString(2), rs.getString(3)));
-            if (!manifest.migrations().equals(recorded)) {
+                    """, (rs, row) -> new LedgerEntry(
+                            new Migration(rs.getInt(1), rs.getString(2), rs.getString(3)), rs.getString(4)));
+            if (!manifest.migrations().equals(recorded.stream().map(LedgerEntry::migration).toList())) {
                 throw new IllegalStateException("Database release attestation failed");
             }
-            String digest = jdbc.queryForObject("""
-                    SELECT catalog_sha256 FROM hms_migration.migration_ledger WHERE version = 9
-                    """, String.class);
+            String digest = recorded.getLast().catalogDigest();
             if (digest == null || !digest.matches("[0-9a-f]{64}")) {
                 throw new IllegalStateException("Database release attestation failed");
             }
@@ -159,7 +158,7 @@ public final class ReleaseAttestationGate {
                 }
                 result.add(new Migration(version, id, checksum));
             }
-            if (result.size() != 9) throw new IllegalStateException("Invalid migration manifest");
+            if (result.size() != 10) throw new IllegalStateException("Invalid migration manifest");
             byte[] digestResource = validateManifestResource(json, "catalogDigest");
             validateManifestResource(json, "releaseVerifier");
             Matcher verifierMatcher = Pattern.compile("\\\"verifier\\\"\\s*:\\s*\\{\\s*\\\"path\\\"\\s*:\\s*\\\"([^\\\"]+)\\\"\\s*,\\s*\\\"sha256\\\"\\s*:\\s*\\\"([0-9a-f]{64})\\\"\\s*\\}").matcher(json);
@@ -234,6 +233,7 @@ public final class ReleaseAttestationGate {
     }
 
     private record AttestationManifest(List<Migration> migrations, String catalogDigestQuery) { }
+    record LedgerEntry(Migration migration, String catalogDigest) { }
     record Migration(int version, String id, String checksum) { }
     record Identity(String database, String user, long oid, int version) { }
 

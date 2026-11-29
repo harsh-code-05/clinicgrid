@@ -13,6 +13,12 @@ import java.util.Optional;
 
 public interface DoctorApplicationRepository extends JpaRepository<DoctorApplication, Long> {
 
+    String PUBLIC_DISCOVERY_APPROVAL = """
+            NOT EXISTS (SELECT approval.id FROM DoctorApplication approval
+                        WHERE approval.user = u
+                          AND approval.status <> com.harsh.hospitalmanagement.enums.ApplicationStatus.APPROVED)
+            """;
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT a FROM DoctorApplication a WHERE a.id = :id")
     Optional<DoctorApplication> findByIdForUpdate(@Param("id") Long id);

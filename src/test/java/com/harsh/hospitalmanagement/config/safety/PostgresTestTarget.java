@@ -24,7 +24,8 @@ public final class PostgresTestTarget {
     private static final String H2_URL = "jdbc:h2:mem:doctor_audit_atomicity;DB_CLOSE_DELAY=-1;"
             + "DB_CLOSE_ON_EXIT=FALSE;MODE=PostgreSQL";
     private static final List<String> MIGRATIONS = List.of(
-            "BASELINE", "SCH-02", "DISCO-01", "DISCO-02", "DOC-01", "AI-01", "AI-02", "APPT-CANCEL-01", "BILL-01");
+            "BASELINE", "SCH-02", "DISCO-01", "DISCO-02", "DOC-01", "AI-01", "AI-02", "APPT-CANCEL-01",
+            "BILL-01", "DISCO-03");
 
     private final String database;
     private final long oid;
@@ -167,7 +168,7 @@ public final class PostgresTestTarget {
                 }
                 try (var result = statement.executeQuery("""
                         SELECT version, migration_id, sha256, catalog_sha256, applied_at IS NOT NULL
-                        FROM hms_migration.migration_ledger ORDER BY version LIMIT 10
+                        FROM hms_migration.migration_ledger ORDER BY version
                         """)) {
                     for (int i = 0; i < MIGRATIONS.size(); i++) {
                         if (!result.next() || result.getInt(1) != i + 1 || !MIGRATIONS.get(i).equals(result.getString(2))

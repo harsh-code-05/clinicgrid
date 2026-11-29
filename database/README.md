@@ -21,6 +21,7 @@ The canonical fresh-database order is:
 7. `ai-02-cloudflare-source.sql`
 8. `appt-cancel-01-workflow.sql`
 9. `bill-01-schema.sql`
+10. `disco-03-doctor-practice-district.sql`
 
 Historical reconciliation scripts are not part of this sequence. A failed run is
 left in place for inspection. Review the migration ledger and catalog digest before
