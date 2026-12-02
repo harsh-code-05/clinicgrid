@@ -233,6 +233,12 @@ public class LocationSearchService {
                 ? Optional.of(new LocationSuggestion(id, city, state, null, type, source, id)) : Optional.empty();
     }
 
+    /**
+     * Converts a validated suggestion selection into a discovery filter.
+     * Only {@code DISTRICT} carries an LGD district code; {@code CITY} and {@code AREA}
+     * suggestions carry {@code districtCode = null} so discovery filters against active clinic
+     * addresses rather than guessing ambiguous city-to-district mappings.
+     */
     public Filter resolveFilter(String id, String type, String name, String state, String parentCity) {
         if ("DISTRICT".equals(type)) {
             if (id == null || !id.matches("^[1-9][0-9]{0,8}$")) {

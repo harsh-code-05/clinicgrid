@@ -9,6 +9,7 @@ import com.harsh.hospitalmanagement.entity.Patient;
 import com.harsh.hospitalmanagement.entity.Specialization;
 import com.harsh.hospitalmanagement.entity.User;
 import com.harsh.hospitalmanagement.enums.ApplicationStatus;
+import com.harsh.hospitalmanagement.enums.AppointmentSlotOutcome;
 import com.harsh.hospitalmanagement.enums.AppointmentStatus;
 import com.harsh.hospitalmanagement.enums.AuditEventType;
 import com.harsh.hospitalmanagement.enums.ConsultationMode;
@@ -16,6 +17,7 @@ import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.SlotStatus;
 import com.harsh.hospitalmanagement.enums.VerificationStatus;
 import com.harsh.hospitalmanagement.exception.ConflictException;
+import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.repository.AppointmentRepository;
 import com.harsh.hospitalmanagement.repository.AppointmentSlotRepository;
 import com.harsh.hospitalmanagement.repository.AuditLogRepository;
@@ -61,6 +63,7 @@ import static org.hamcrest.Matchers.startsWith;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -83,6 +86,7 @@ class DoctorLocationControllerTest {
     private static final String LOCATIONS = "/api/doctors/{doctorId}/locations";
     private static final String CLINIC = LOCATIONS + "/{locationId}";
     private static final String VIDEO_FEE = "/api/doctors/{doctorId}/video-fee";
+    private static final String PRACTICE_DISTRICT = "/api/doctors/{doctorId}/practice-district";
     private static final BigDecimal INITIAL_VIDEO_FEE = new BigDecimal("45.00");
 
     @Autowired private MockMvc mvc;
@@ -140,7 +144,7 @@ class DoctorLocationControllerTest {
     }
 
     @Test
-    void persistsDistrictAndClearsItWhenAnOlderClientChangesTheAddress() throws Exception {
+    void persistsDistrictAcrossSameAreaEditsAndClearsItWhenClinicRelocatesWithoutDistrict() throws Exception {
         String payload = clinicJson("District Clinic", "25.50");
         mvc.perform(post(LOCATIONS, owner.getId()).session(ownerSession).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON)
@@ -151,13 +155,15 @@ class DoctorLocationControllerTest {
         var clinic = locations.findAllByDoctor_IdAndActiveTrueAndArchivedFalseOrderByIdAsc(owner.getId()).getFirst();
         assertThat(clinic.getLgdDistrictCode()).isEqualTo(157);
         mvc.perform(put(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
-                        .contentType(MediaType.APPLICATION_JSON).content(clinicJson("Renamed Clinic", "25.50")))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload.replace("10 Main Street", "20 Main Street").replace("Uttar Pradesh", "UP")))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.state").value("Uttar Pradesh"))
                 .andExpect(jsonPath("$.lgdDistrictCode").value(157));
 
         mvc.perform(put(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(payload.replace("10 Main Street", "20 Main Street")))
+                        .content(payload.replace("Kanpur", "Lucknow").replace("208001", "226001")))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.lgdDistrictCode").doesNotExist());
         assertThat(locations.findById(clinic.getId()).orElseThrow().getLgdDistrictCode()).isNull();
@@ -216,15 +222,79 @@ class DoctorLocationControllerTest {
     void publicOffersHideDoctorsWhoLackApprovalOrVerification(ApplicationStatus status,
                                                              VerificationStatus verification) throws Exception {
         var offer = offers(null, ConsultationMode.VIDEO).getFirst();
+        var v1Slot = v1Slot(13);
         saveApplication(status);
         owner.setVerificationStatus(verification);
         doctors.saveAndFlush(owner);
 
         assertThat(slots.findDiscoverableOffers(owner.getId(), offer.getDate())).isEmpty();
+        assertThat(slots.isDiscoverableOffer(offer.getId())).isFalse();
+        assertThat(slots.hasValidActiveOfferProvenance(offer.getId())).isFalse();
+        assertThat(slots.isBookable(v1Slot.getId())).isFalse();
+        assertThat(slotService.getDiscoverableOffers(owner.getId(), offer.getDate())).isEmpty();
+        assertThat(slotService.getAvailableSlots(owner.getId(), v1Slot.getDate())).isEmpty();
         mvc.perform(get("/api/v2/discovery/doctors/{doctorId}/slots", owner.getId())
                         .param("date", offer.getDate().toString()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(0));
+        mvc.perform(get("/api/appointment-slots/available")
+                        .param("doctorId", owner.getId().toString())
+                        .param("date", v1Slot.getDate().toString())
+                        .session(session(user(Role.PATIENT))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(0));
+
+        var patient = new Patient();
+        patient.setUser(user(Role.PATIENT));
+        patients.save(patient);
+        var actor = account(patient.getUser());
+        assertThatThrownBy(() -> appointmentService.bookVersionedOffer(
+                offer.getId(), offer.getDate(), offer.getOfferVersion(), "Unauthorized offer book", actor))
+                .isInstanceOf(ForbiddenException.class);
+        assertThatThrownBy(() -> appointmentService.bookAppointment(
+                patient.getId(), owner.getId(), v1Slot.getId(), v1Slot.getDate(), "Unauthorized v1 book", actor))
+                .isInstanceOf(ForbiddenException.class);
+        assertThat(appointments.findByDoctor_User_IdOrderByCreatedAtDesc(owner.getUser().getId())).isEmpty();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"PENDING", "REJECTED"})
+    void cancellationWithholdsAndRetiresOffersWhenApprovalIsNotApproved(ApplicationStatus postBookingStatus) {
+        var application = saveApplication(ApplicationStatus.APPROVED);
+        var v2Offer = offers(null, ConsultationMode.VIDEO).getFirst();
+        var v1Slot = v1Slot(13);
+
+        var patient = new Patient();
+        patient.setUser(user(Role.PATIENT));
+        patients.save(patient);
+        var actor = account(patient.getUser());
+
+        var v2Booking = appointmentService.bookVersionedOffer(
+                v2Offer.getId(), v2Offer.getDate(), v2Offer.getOfferVersion(), "V2 visit", actor);
+        var v1Booking = appointmentService.bookAppointment(
+                patient.getId(), owner.getId(), v1Slot.getId(), v1Slot.getDate(), "V1 visit", actor);
+
+        application.setStatus(postBookingStatus);
+        applications.saveAndFlush(application);
+
+        var cancelledV2 = appointmentService.cancelAppointment(v2Booking.getId(), actor, "ROLE_PATIENT", "Changed plan");
+        var cancelledV1 = appointmentService.cancelAppointment(v1Booking.getId(), actor, "ROLE_PATIENT", "Changed plan");
+
+        assertThat(cancelledV2.getCancellationSlotOutcome()).isEqualTo(AppointmentSlotOutcome.WITHHELD);
+        assertThat(cancelledV1.getCancellationSlotOutcome()).isEqualTo(AppointmentSlotOutcome.WITHHELD);
+        assertThat(slots.findById(v2Offer.getId()).orElseThrow().isRetired()).isTrue();
+        assertThat(slots.findById(v1Slot.getId()).orElseThrow().isRetired()).isTrue();
+        assertThat(slots.isDiscoverableOffer(v2Offer.getId())).isFalse();
+        assertThat(slots.hasValidActiveOfferProvenance(v2Offer.getId())).isFalse();
+        assertThat(slots.isBookable(v1Slot.getId())).isFalse();
+        assertThat(slots.findDiscoverableOffers(owner.getId(), v2Offer.getDate())).isEmpty();
+        assertThat(slotService.getAvailableSlots(owner.getId(), v1Slot.getDate())).isEmpty();
+        assertThatThrownBy(() -> appointmentService.bookVersionedOffer(
+                v2Offer.getId(), v2Offer.getDate(), v2Offer.getOfferVersion(), "Rebook unauthorized V2", actor))
+                .isInstanceOf(ForbiddenException.class);
+        assertThatThrownBy(() -> appointmentService.bookAppointment(
+                patient.getId(), owner.getId(), v1Slot.getId(), v1Slot.getDate(), "Rebook unauthorized V1", actor))
+                .isInstanceOf(ForbiddenException.class);
     }
 
     @Test
@@ -434,7 +504,456 @@ class DoctorLocationControllerTest {
                 .andExpect(status().isMethodNotAllowed());
     }
 
-    private void saveApplication(ApplicationStatus status) {
+    @Test
+    void includeInactiveListsInactiveNonArchivedClinicsWithoutLeakingArchivedOrForeignClinics() throws Exception {
+        var first = clinic(owner, "First clinic", true);
+        var inactive = clinic(owner, "Draft inactive clinic", false);
+        var archived = clinic(owner, "Archived clinic", true);
+        locationService.archive(owner.getId(), archived.getId(), authentication(owner.getUser()));
+        clinic(doctor(), "Another doctor's clinic", false);
+
+        mvc.perform(get(LOCATIONS, owner.getId()).param("includeInactive", "true").session(ownerSession))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(2))
+                .andExpect(jsonPath("$[0].id").value(first.getId().intValue()))
+                .andExpect(jsonPath("$[1].id").value(inactive.getId().intValue()))
+                .andExpect(jsonPath("$[1].active").value(false));
+
+        mvc.perform(get(LOCATIONS, owner.getId()).param("includeInactive", "invalid").session(ownerSession))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void getSingleClinicReturnsOwnedNonArchivedClinicAndEnforcesOwnership() throws Exception {
+        var inactive = clinic(owner, "Inactive clinic", false);
+        var archived = clinic(owner, "Archived clinic", true);
+        locationService.archive(owner.getId(), archived.getId(), authentication(owner.getUser()));
+        var foreignClinic = clinic(doctor(), "Foreign clinic", true);
+        var otherDoctorSession = session(doctor().getUser());
+        var adminSession = session(user(Role.ADMIN));
+        var patientSession = session(user(Role.PATIENT));
+
+        mvc.perform(get(CLINIC, owner.getId(), inactive.getId()).session(ownerSession))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(inactive.getId().intValue()))
+                .andExpect(jsonPath("$.active").value(false));
+
+        mvc.perform(get(CLINIC, owner.getId(), inactive.getId()).session(adminSession))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(inactive.getId().intValue()));
+
+        mvc.perform(get(CLINIC, owner.getId(), archived.getId()).session(ownerSession))
+                .andExpect(status().isNotFound());
+        mvc.perform(get(CLINIC, owner.getId(), foreignClinic.getId()).session(ownerSession))
+                .andExpect(status().isNotFound());
+        mvc.perform(get(CLINIC, owner.getId(), inactive.getId()).session(otherDoctorSession))
+                .andExpect(status().isForbidden());
+        mvc.perform(get(CLINIC, owner.getId(), inactive.getId()).session(patientSession))
+                .andExpect(status().isForbidden());
+        mvc.perform(get(CLINIC, owner.getId(), inactive.getId()))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get(CLINIC, owner.getId(), 0).session(ownerSession))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void patchClinicPreservesDistrictAndValidatesPartialUpdatesAndOwnership() throws Exception {
+        mvc.perform(post(LOCATIONS, owner.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(clinicJson("Patch Clinic", "30.00", 157)))
+                .andExpect(status().isCreated());
+        var clinic = locations.findAllByDoctor_IdAndActiveTrueAndArchivedFalseOrderByIdAsc(owner.getId()).getFirst();
+        var offer = offers(clinic, ConsultationMode.IN_CLINIC).getFirst();
+
+        mvc.perform(patch(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "clinicName": "  Patched Clinic  ",
+                                  "addressLine1": "25 Main Street",
+                                  "state": "UP",
+                                  "contactPhone": "+91 98765-43210",
+                                  "inClinicFee": 45.00,
+                                  "active": false
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.clinicName").value("Patched Clinic"))
+                .andExpect(jsonPath("$.addressLine1").value("25 Main Street"))
+                .andExpect(jsonPath("$.state").value("Uttar Pradesh"))
+                .andExpect(jsonPath("$.contactPhone").value("+919876543210"))
+                .andExpect(jsonPath("$.inClinicFee").value(45.00))
+                .andExpect(jsonPath("$.active").value(false))
+                .andExpect(jsonPath("$.lgdDistrictCode").value(157));
+        assertThat(slots.findById(offer.getId()).orElseThrow().isRetired()).isTrue();
+
+        mvc.perform(patch(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "state": "Maharashtra"
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("LGD district does not belong to the clinic state"));
+
+        mvc.perform(patch(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "city": "Lucknow",
+                                  "postalCode": "226001"
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.city").value("Lucknow"))
+                .andExpect(jsonPath("$.postalCode").value("226001"))
+                .andExpect(jsonPath("$.lgdDistrictCode").doesNotExist());
+
+        var otherSession = session(doctor().getUser());
+        mvc.perform(patch(CLINIC, owner.getId(), clinic.getId()).session(otherSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"active\":true}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(patch(CLINIC, owner.getId(), clinic.getId()).session(ownerSession)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"active\":true}"))
+                .andExpect(status().isForbidden());
+
+        locationService.archive(owner.getId(), clinic.getId(), authentication(owner.getUser()));
+        mvc.perform(patch(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"active\":true}"))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
+    void validatesCanonicalStateSixDigitIndianPinAndNormalizedPhoneNumbers() throws Exception {
+        mvc.perform(post(LOCATIONS, owner.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(clinicJson("Alias State Clinic", "25.00")
+                                .replace("\"Uttar Pradesh\"", "\"UP\"")
+                                .replace("\"208001\"", "\" 208001 \"")
+                                .replace("\"5550100\"", "\"(020) 2555-0100\"")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.state").value("Uttar Pradesh"))
+                .andExpect(jsonPath("$.postalCode").value("208001"))
+                .andExpect(jsonPath("$.contactPhone").value("02025550100"));
+
+        mvc.perform(post(LOCATIONS, owner.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(clinicJson("Bad State Clinic", "25.00").replace("Uttar Pradesh", "Atlantis")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Select a valid Indian state or union territory"));
+
+        for (String badPin : List.of("000001", "20800", "2080012", "20800A")) {
+            mvc.perform(post(LOCATIONS, owner.getId()).session(ownerSession).with(csrf())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(clinicJson("Bad Pin Clinic", "25.00").replace("208001", badPin)))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.errors.postalCode").exists());
+        }
+
+        for (String badPhone : List.of("12345", "abc-123456", "-------")) {
+            mvc.perform(post(LOCATIONS, owner.getId()).session(ownerSession).with(csrf())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(clinicJson("Bad Phone Clinic", "25.00").replace("5550100", badPhone)))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.errors.contactPhone").exists());
+        }
+
+        for (String malformedNormalizedPhone : List.of("00000000", "+91 12345")) {
+            mvc.perform(post(LOCATIONS, owner.getId()).session(ownerSession).with(csrf())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(clinicJson("Malformed Normalized Phone Clinic", "25.00")
+                                    .replace("5550100", malformedNormalizedPhone)))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.errors.contactPhone").exists());
+        }
+
+        mvc.perform(post(LOCATIONS, owner.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(clinicJson("Parenthesized India Phone Clinic", "25.00")
+                                .replace("\"5550100\"", "\"(+91) 9876543210\"")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.contactPhone").value("+919876543210"));
+    }
+
+    @Test
+    void doctorMeAndPracticeDistrictUpdateEnforceOwnershipApprovalAndSecurity() throws Exception {
+        mvc.perform(get("/api/doctors/me").session(ownerSession))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")))
+                .andExpect(jsonPath("$.id").value(owner.getId().intValue()))
+                .andExpect(jsonPath("$.verificationStatus").value("VERIFIED"))
+                .andExpect(jsonPath("$.videoConsultationFee").value(45.00))
+                .andExpect(jsonPath("$.practiceDistrictCode").doesNotExist())
+                .andExpect(jsonPath("$.idProofDocumentPath").doesNotExist())
+                .andExpect(jsonPath("$.qualificationDocumentPath").doesNotExist());
+
+        mvc.perform(put(PRACTICE_DISTRICT, owner.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"practiceStateCode\":9,\"practiceDistrictCode\":157}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("PRACTICE_DISTRICT_UNSUPPORTED"));
+
+        var app = saveApplication(ApplicationStatus.APPROVED);
+        app.setPracticeLgdDistrictCode(157);
+        applications.saveAndFlush(app);
+
+        mvc.perform(get("/api/doctors/me").session(ownerSession))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.practiceStateCode").value(9))
+                .andExpect(jsonPath("$.practiceStateName").value("Uttar Pradesh"))
+                .andExpect(jsonPath("$.practiceDistrictCode").value(157))
+                .andExpect(jsonPath("$.practiceDistrictName").value("Kanpur Nagar"))
+                .andExpect(jsonPath("$.applicationStatus").value("APPROVED"));
+
+        mvc.perform(put(PRACTICE_DISTRICT, owner.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"practiceStateCode\":27,\"practiceDistrictCode\":157}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Practice district does not belong to the selected state"));
+
+        mvc.perform(put(PRACTICE_DISTRICT, owner.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"practiceStateCode\":9,\"practiceDistrictCode\":156}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.practiceStateCode").value(9))
+                .andExpect(jsonPath("$.practiceDistrictCode").value(156));
+
+        mvc.perform(get("/api/doctors/me").session(ownerSession))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.practiceDistrictCode").value(156));
+
+        var adminSession = session(user(Role.ADMIN));
+        var otherDoctorSession = session(doctor().getUser());
+        var patientSession = session(user(Role.PATIENT));
+
+        mvc.perform(put(PRACTICE_DISTRICT, owner.getId()).session(adminSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"practiceStateCode\":9,\"practiceDistrictCode\":157}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.practiceDistrictCode").value(157));
+
+        mvc.perform(put(PRACTICE_DISTRICT, owner.getId()).session(otherDoctorSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"practiceStateCode\":9,\"practiceDistrictCode\":156}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(put(PRACTICE_DISTRICT, owner.getId()).session(patientSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"practiceStateCode\":9,\"practiceDistrictCode\":156}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(put(PRACTICE_DISTRICT, owner.getId()).session(ownerSession)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"practiceStateCode\":9,\"practiceDistrictCode\":156}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(put(PRACTICE_DISTRICT, owner.getId()).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"practiceStateCode\":9,\"practiceDistrictCode\":156}"))
+                .andExpect(status().isUnauthorized());
+
+        mvc.perform(get("/api/doctors/me")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/doctors/me").session(patientSession)).andExpect(status().isForbidden());
+        mvc.perform(get("/api/doctors/me").session(adminSession)).andExpect(status().isForbidden());
+
+        var clinic = clinic(owner, "Rejected Check Clinic", true);
+        app.setStatus(ApplicationStatus.REJECTED);
+        applications.saveAndFlush(app);
+
+        mvc.perform(put(PRACTICE_DISTRICT, owner.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"practiceStateCode\":9,\"practiceDistrictCode\":156}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(patch(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"clinicName\":\"Blocked Update\"}"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void appliesSensitiveHeadersConsistentlyAndReturnsJsonForTypeMismatchErrors() throws Exception {
+        var createdClinic = clinic(owner, "Headers Clinic", true);
+
+        mvc.perform(get(LOCATIONS, owner.getId()).session(ownerSession))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("Pragma", "no-cache"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"));
+
+        mvc.perform(get(CLINIC, owner.getId(), createdClinic.getId()).session(ownerSession))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("Pragma", "no-cache"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"));
+
+        mvc.perform(patch(CLINIC, owner.getId(), createdClinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"clinicName\":\"Headers Patched\"}"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("Pragma", "no-cache"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"));
+
+        mvc.perform(put(VIDEO_FEE, owner.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"fee\":100}"))
+                .andExpect(status().isNoContent())
+                .andExpect(header().string("Cache-Control", "no-store"));
+
+        mvc.perform(delete(CLINIC, owner.getId(), createdClinic.getId()).session(ownerSession).with(csrf()))
+                .andExpect(status().isNoContent())
+                .andExpect(header().string("Cache-Control", "no-store"));
+
+        for (var badRequest : List.of(
+                get(LOCATIONS, "not-a-number").session(ownerSession),
+                get(CLINIC, owner.getId(), "not-a-number").session(ownerSession),
+                get(LOCATIONS, owner.getId()).param("includeInactive", "invalid").session(ownerSession),
+                put(PRACTICE_DISTRICT, "not-a-number").session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"practiceStateCode\":9,\"practiceDistrictCode\":157}"))) {
+            mvc.perform(badRequest)
+                    .andExpect(status().isBadRequest())
+                    .andExpect(header().string("Cache-Control", "no-store"))
+                    .andExpect(header().string("Pragma", "no-cache"))
+                    .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                    .andExpect(jsonPath("$.status").value(400))
+                    .andExpect(jsonPath("$.message").value(startsWith("Invalid value for parameter '")));
+        }
+    }
+
+    @Test
+    void putAndPatchEnforceConsistentStateAndBlankValidation() throws Exception {
+        mvc.perform(post(LOCATIONS, owner.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(clinicJson("Consistent State Clinic", "30.00", 157)))
+                .andExpect(status().isCreated());
+        var clinic = locations.findAllByDoctor_IdAndActiveTrueAndArchivedFalseOrderByIdAsc(owner.getId()).getFirst();
+
+        // Same locality/city/PIN with only state changed to Maharashtra must reject on PUT just like PATCH.
+        mvc.perform(put(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(clinicJson("Consistent State Clinic", "30.00")
+                                .replace("Uttar Pradesh", "Maharashtra")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("LGD district does not belong to the clinic state"));
+
+        // Blank PATCH strings fail bean validation with field errors matching POST/PUT.
+        mvc.perform(patch(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"clinicName\":\"   \",\"locality\":\"\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Validation failed"))
+                .andExpect(jsonPath("$.errors.clinicName").exists())
+                .andExpect(jsonPath("$.errors.locality").exists());
+    }
+
+    @Test
+    void legacyClinicCanBeDeactivatedSafelyWithoutBlockingOnUncanonicalState() throws Exception {
+        DoctorLocation legacyClinic = new DoctorLocation();
+        legacyClinic.setDoctor(owner);
+        legacyClinic.setClinicName("Legacy Clinic");
+        legacyClinic.setAddressLine1("1 Old Road");
+        legacyClinic.setLocality("Central");
+        legacyClinic.setCity("Kanpur");
+        legacyClinic.setState("Legacy-Uncanonical-State");
+        legacyClinic.setPostalCode("208001");
+        legacyClinic.setContactPhone("5550100");
+        legacyClinic.setInClinicFee(new BigDecimal("40.00"));
+        legacyClinic.setActive(true);
+        legacyClinic.setArchived(false);
+        legacyClinic = locations.saveAndFlush(legacyClinic);
+        var offer = offers(legacyClinic, ConsultationMode.IN_CLINIC).getFirst();
+
+        mvc.perform(patch(CLINIC, owner.getId(), legacyClinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"active\":false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.active").value(false))
+                .andExpect(jsonPath("$.state").value("Legacy-Uncanonical-State"));
+        assertThat(slots.findById(offer.getId()).orElseThrow().isRetired()).isTrue();
+
+        mvc.perform(patch(CLINIC, owner.getId(), legacyClinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"active\":true}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Select a valid Indian state or union territory"));
+    }
+
+    @Test
+    void emptyAndNoOpPatchRequestsDoNotRetireClinicOffers() throws Exception {
+        var clinic = clinic(owner, "No-Op Clinic", true);
+        var offer = offers(clinic, ConsultationMode.IN_CLINIC).getFirst();
+
+        mvc.perform(patch(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.clinicName").value("No-Op Clinic"));
+        assertThat(slots.findById(offer.getId()).orElseThrow().isRetired()).isFalse();
+
+        mvc.perform(patch(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "clinicName": "  No-Op Clinic ",
+                                  "state": "UP",
+                                  "inClinicFee": 25.0,
+                                  "active": true
+                                }
+                                """))
+                .andExpect(status().isOk());
+        assertThat(slots.findById(offer.getId()).orElseThrow().isRetired()).isFalse();
+
+        mvc.perform(patch(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"inClinicFee\": 30.00}"))
+                .andExpect(status().isOk());
+        assertThat(slots.findById(offer.getId()).orElseThrow().isRetired()).isTrue();
+    }
+
+    @Test
+    void rejectsFractionalOrNonIntegerDistrictCodesAndNulCharacters() throws Exception {
+        saveApplication(ApplicationStatus.APPROVED);
+        var clinic = clinic(owner, "Strict Payload Clinic", true);
+
+        mvc.perform(put(PRACTICE_DISTRICT, owner.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "practiceStateCode": 9.5,
+                                  "practiceDistrictCode": 157
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Invalid request body"));
+
+        mvc.perform(patch(CLINIC, owner.getId(), clinic.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "lgdDistrictCode": "157"
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Invalid request body"));
+
+        mvc.perform(post(LOCATIONS, owner.getId()).session(ownerSession).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "clinicName": "Clinic\\u0000One",
+                                  "addressLine1": "10 Main Street",
+                                  "locality": "Central",
+                                  "city": "Kanpur",
+                                  "state": "Uttar Pradesh",
+                                  "postalCode": "208001",
+                                  "contactPhone": "5550100",
+                                  "inClinicFee": 25.00,
+                                  "active": true
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Clinic name cannot contain NUL characters"));
+    }
+
+    private DoctorApplication saveApplication(ApplicationStatus status) {
         var application = new DoctorApplication();
         application.setUser(owner.getUser());
         application.setSpecialization(owner.getSpecialization());
@@ -443,7 +962,7 @@ class DoctorLocationControllerTest {
         application.setQualification("MBBS");
         application.setExperience(5);
         application.setStatus(status);
-        applications.saveAndFlush(application);
+        return applications.saveAndFlush(application);
     }
 
     private Doctor doctor() {
@@ -481,6 +1000,17 @@ class DoctorLocationControllerTest {
         var actor = account(owner.getUser());
         var availability = availabilityService.createAvailability(request, actor, false);
         return slotService.generateSlots(availability.getId(), actor, false);
+    }
+
+    private AppointmentSlot v1Slot(int startHour) {
+        var request = new DoctorAvailabilityRequest();
+        request.setDoctorId(owner.getId());
+        request.setDate(LocalDate.now().plusDays(2));
+        request.setStartTime(LocalTime.of(startHour, 0));
+        request.setEndTime(LocalTime.of(startHour + 1, 0));
+        var actor = account(owner.getUser());
+        var availability = availabilityService.createAvailability(request, actor, false);
+        return slotService.generateSlots(availability.getId(), actor, false).getFirst();
     }
 
     private static String clinicJson(String name, String fee) {

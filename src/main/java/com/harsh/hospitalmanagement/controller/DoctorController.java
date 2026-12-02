@@ -1,5 +1,7 @@
 package com.harsh.hospitalmanagement.controller;
 
+import com.harsh.hospitalmanagement.config.SensitiveResponseHeaders;
+import com.harsh.hospitalmanagement.dto.DoctorManagementProfileResponse;
 import com.harsh.hospitalmanagement.security.LocalAccount;
 import com.harsh.hospitalmanagement.dto.DoctorRequest;
 import com.harsh.hospitalmanagement.dto.DoctorResponse;
@@ -56,6 +58,14 @@ public class DoctorController {
         Doctor doctor = doctorService.updateDoctor(id, request, adminEmail);
 
         return ResponseEntity.ok(toResponse(doctor));
+    }
+
+    @GetMapping("/me")
+    public ResponseEntity<DoctorManagementProfileResponse> getMyManagementProfile(
+            Authentication authentication) {
+        DoctorManagementProfileResponse profile = doctorService.getMyManagementProfile(
+                LocalAccount.require(authentication));
+        return SensitiveResponseHeaders.apply(ResponseEntity.ok()).body(profile);
     }
 
     @GetMapping

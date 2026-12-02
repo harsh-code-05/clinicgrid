@@ -57,6 +57,7 @@ public class LgdDistrictDirectory {
 
     private static final Map<String, Set<String>> LOCATION_ALIASES = Map.ofEntries(
             Map.entry("bandra kurla complex", Set.of("bkc", "bandra kurla complex")),
+            Map.entry("delhi", Set.of("delhi", "new delhi")),
             Map.entry("gurugram", Set.of("gurgaon", "gurugram")),
             Map.entry("bengaluru", Set.of("bangalore", "bengaluru")),
             Map.entry("mumbai", Set.of("bombay", "mumbai")),
@@ -116,6 +117,8 @@ public class LgdDistrictDirectory {
     public record StateOption(int code, String name, List<DistrictOption> districts) {}
 
     public record DistrictOption(int code, String name) {}
+
+    public record DistrictDetails(int stateCode, String stateName, int districtCode, String districtName) {}
 
     public LgdDistrictDirectory() {
         this("locations/lgd-districts.tsv", "locations/india-localities.tsv");
@@ -410,7 +413,10 @@ public class LgdDistrictDirectory {
         return r * c;
     }
 
-    Optional<String> canonicalState(String value) {
+    public Optional<String> canonicalState(String value) {
+        if (value == null || value.isBlank()) {
+            return Optional.empty();
+        }
         return Optional.ofNullable(canonicalStates.get(normalize(value)));
     }
 
@@ -422,7 +428,19 @@ public class LgdDistrictDirectory {
         return practiceStates;
     }
 
-    int requirePracticeDistrict(Integer stateCode, Integer districtCode) {
+    public Optional<DistrictDetails> findDistrict(Integer districtCode) {
+        if (districtCode == null || districtCode <= 0) {
+            return Optional.empty();
+        }
+        Integer stateCode = districtStateCodes.get(districtCode);
+        LocationSuggestion suggestion = districts.get(districtCode.toString());
+        if (stateCode == null || suggestion == null) {
+            return Optional.empty();
+        }
+        return Optional.of(new DistrictDetails(stateCode, suggestion.state(), districtCode, suggestion.name()));
+    }
+
+    public int requirePracticeDistrict(Integer stateCode, Integer districtCode) {
         if (stateCode == null || districtCode == null) {
             throw new BadRequestException("Practice state and district are required");
         }

@@ -131,7 +131,7 @@ class DoctorDiscoveryServiceTest {
     }
 
     @Test
-    void districtFiltersUseClinicsWithoutAModeAndRegisteredDistrictForVideo() {
+    void districtFiltersMatchClinicsAndVideoPracticeDistrictsAccordingToMode() {
         saveApplication(verifiedDoctorA, ApplicationStatus.APPROVED, 157);
         saveApplication(verifiedDoctorB, ApplicationStatus.APPROVED, 156);
         var otherDistrictClinic = createLocation(verifiedDoctorB, "Second practice clinic", "Rania", "Akbarpur",
@@ -143,7 +143,12 @@ class DoctorDiscoveryServiceTest {
         var kanpurNagar = locations.resolveFilter("157", "DISTRICT", null, null, null);
         var kanpurDehat = locations.resolveFilter("156", "DISTRICT", null, null, null);
 
-        assertThat(discoveryService.discoverDoctors(null, null, null, kanpurNagar)).isEmpty();
+        assertThat(discoveryService.discoverDoctors(null, null, null, kanpurNagar)).singleElement()
+                .satisfies(doctor -> {
+                    assertThat(doctor.doctorId()).isEqualTo(verifiedDoctorA.getId());
+                    assertThat(doctor.consultationModes()).containsExactly(ConsultationMode.VIDEO);
+                    assertThat(doctor.clinics()).isEmpty();
+                });
         assertThat(discoveryService.discoverDoctors(null, null, null, kanpurDehat))
                 .extracting(DoctorDiscoveryResponse::doctorId).containsExactly(verifiedDoctorB.getId());
         assertThat(discoveryService.discoverDoctors(null, null, "VIDEO", kanpurNagar)).singleElement()
@@ -164,7 +169,7 @@ class DoctorDiscoveryServiceTest {
     }
 
     @Test
-    void videoDistrictUsesOnlyRegisteredDistrictAndInPersonSearchReturnsEachMatchingClinic() {
+    void videoDistrictMatchesRegisteredDistrictOrActiveClinicWhileInClinicRequiresActiveClinic() {
         saveApplication(verifiedDoctorA, ApplicationStatus.APPROVED, 157);
         for (String name : List.of("Rania clinic", "Akbarpur clinic")) {
             var clinic = createLocation(verifiedDoctorA, name, "Rania", "Akbarpur", "Uttar Pradesh",
@@ -176,9 +181,19 @@ class DoctorDiscoveryServiceTest {
         var registeredDistrict = new LocationSearchService.Filter(null, Set.of(), 157, null);
         var clinicDistrict = new LocationSearchService.Filter(null, Set.of(), 156, null);
 
-        assertThat(discoveryService.discoverDoctors(null, null, "VIDEO", registeredDistrict))
-                .extracting(DoctorDiscoveryResponse::doctorId).containsExactly(verifiedDoctorA.getId());
-        assertThat(discoveryService.discoverDoctors(null, null, "VIDEO", clinicDistrict)).isEmpty();
+        assertThat(discoveryService.discoverDoctors(null, null, "VIDEO", registeredDistrict)).singleElement()
+                .satisfies(doctor -> {
+                    assertThat(doctor.doctorId()).isEqualTo(verifiedDoctorA.getId());
+                    assertThat(doctor.consultationModes()).containsExactly(ConsultationMode.VIDEO);
+                    assertThat(doctor.clinics()).isEmpty();
+                });
+        assertThat(discoveryService.discoverDoctors(null, null, "VIDEO", clinicDistrict)).singleElement()
+                .satisfies(doctor -> {
+                    assertThat(doctor.doctorId()).isEqualTo(verifiedDoctorA.getId());
+                    assertThat(doctor.consultationModes()).containsExactly(ConsultationMode.IN_CLINIC, ConsultationMode.VIDEO);
+                    assertThat(doctor.clinics()).extracting(DoctorDiscoveryResponse.ClinicLocationInfo::clinicName)
+                            .containsExactly("Rania clinic", "Akbarpur clinic");
+                });
         assertThat(discoveryService.discoverDoctors(null, null, "IN_CLINIC", registeredDistrict)).isEmpty();
         assertThat(discoveryService.discoverDoctors(null, null, "IN_CLINIC", clinicDistrict))
                 .singleElement().satisfies(doctor -> {
@@ -189,7 +204,7 @@ class DoctorDiscoveryServiceTest {
     }
 
     @Test
-    void legacyDoctorWithoutRegisteredDistrictCanUseClinicAndUnfilteredVideoSearch() {
+    void legacyDoctorWithoutRegisteredDistrictCanUseClinicForInClinicAndVideoDistrictSearch() {
         saveApplication(verifiedDoctorA, ApplicationStatus.APPROVED, null);
         var clinic = createLocation(verifiedDoctorA, "Legacy clinic", "Rania", "Akbarpur", "Uttar Pradesh",
                 "209304", new BigDecimal("650.00"), true, false);
@@ -197,7 +212,8 @@ class DoctorDiscoveryServiceTest {
         locationRepository.saveAndFlush(clinic);
         var district = new LocationSearchService.Filter(null, Set.of(), 156, null);
 
-        assertThat(discoveryService.discoverDoctors(null, null, "VIDEO", district)).isEmpty();
+        assertThat(discoveryService.discoverDoctors(null, null, "VIDEO", district))
+                .extracting(DoctorDiscoveryResponse::doctorId).containsExactly(verifiedDoctorA.getId());
         assertThat(discoveryService.discoverDoctors(null, null, "VIDEO"))
                 .extracting(DoctorDiscoveryResponse::doctorId).containsExactly(verifiedDoctorA.getId());
         assertThat(discoveryService.discoverDoctors(null, null, "IN_CLINIC", district))
@@ -423,6 +439,147 @@ class DoctorDiscoveryServiceTest {
         createLocation(verifiedDoctorA, "Available clinic", " COLABA ", "Mumbai", "Maharashtra", "400001", fee, true, false);
         assertThat(discoveryService.discoverDoctors(null, null, null, location))
                 .extracting(DoctorDiscoveryResponse::doctorId).containsExactly(verifiedDoctorA.getId());
+    }
+
+    @Test
+    void cityAndAreaVideoFiltersRequireActiveClinicsEvenWithApprovedPracticeDistrict() {
+        Doctor videoOnlyInMumbaiDistrict = createDoctor("Vidya", "Rao", cardiology, VerificationStatus.VERIFIED,
+                new BigDecimal("450.00"), 6);
+        saveApplication(verifiedDoctorA, ApplicationStatus.APPROVED, 482);
+        saveApplication(videoOnlyInMumbaiDistrict, ApplicationStatus.APPROVED, 482);
+
+        var locations = new LocationSearchService(new LgdDistrictDirectory(), new GooglePlacesAutocomplete("", null));
+        var mumbaiCity = locations.resolveFilter("loc-city-mumbai", "CITY", "Mumbai", "Maharashtra", null);
+        var bandraArea = locations.resolveFilter("loc-mumbai-bandra", "AREA", "Bandra", "Maharashtra", "Mumbai");
+        var mumbaiDistrict = locations.resolveFilter("482", "DISTRICT", null, null, null);
+
+        assertThat(discoveryService.discoverDoctors(null, null, "VIDEO", mumbaiCity))
+                .extracting(DoctorDiscoveryResponse::doctorId).containsExactly(verifiedDoctorA.getId());
+        assertThat(discoveryService.discoverDoctors(null, null, "VIDEO", bandraArea))
+                .extracting(DoctorDiscoveryResponse::doctorId).containsExactly(verifiedDoctorA.getId());
+        assertThat(discoveryService.discoverDoctors(null, null, "VIDEO", mumbaiDistrict))
+                .extracting(DoctorDiscoveryResponse::doctorId)
+                .containsExactlyInAnyOrder(verifiedDoctorA.getId(), videoOnlyInMumbaiDistrict.getId());
+    }
+
+    @Test
+    void cityAndLocalityAliasesMatchCityAreaAndFreeTextQueries() {
+        createLocation(verifiedDoctorA, "Bengaluru Clinic", "Indiranagar", "Bengaluru", "Karnataka",
+                "560038", new BigDecimal("700.00"), true, false);
+        createLocation(verifiedDoctorA, "BKC Clinic", "Bandra Kurla Complex", "Bombay", "Maharashtra",
+                "400051", new BigDecimal("850.00"), true, false);
+        createLocation(verifiedDoctorB, "Gurugram Clinic", "DLF Phase 2", "Gurugram", "Haryana",
+                "122002", new BigDecimal("600.00"), true, false);
+
+        assertThat(discoveryService.discoverDoctors(null, "Bangalore", null))
+                .extracting(DoctorDiscoveryResponse::doctorId).containsExactly(verifiedDoctorA.getId());
+        assertThat(discoveryService.discoverDoctors(null, "Gurgaon", null))
+                .extracting(DoctorDiscoveryResponse::doctorId).containsExactly(verifiedDoctorB.getId());
+
+        var bangaloreFilter = new LocationSearchService.Filter("bangalore", Set.of("karnataka", "ka"), null, null);
+        assertThat(discoveryService.discoverDoctors(null, null, "IN_CLINIC", bangaloreFilter))
+                .singleElement().satisfies(doc -> {
+                    assertThat(doc.doctorId()).isEqualTo(verifiedDoctorA.getId());
+                    assertThat(doc.clinics()).extracting(DoctorDiscoveryResponse.ClinicLocationInfo::clinicName)
+                            .containsExactly("Bengaluru Clinic");
+                });
+
+        var bkcFilter = new LocationSearchService.Filter("mumbai", Set.of("maharashtra", "mh"), null, "bkc");
+        assertThat(discoveryService.discoverDoctors(null, null, null, bkcFilter))
+                .singleElement().satisfies(doc -> {
+                    assertThat(doc.doctorId()).isEqualTo(verifiedDoctorA.getId());
+                    assertThat(doc.clinics()).extracting(DoctorDiscoveryResponse.ClinicLocationInfo::clinicName)
+                            .containsExactly("BKC Clinic");
+                });
+    }
+
+    @Test
+    void freeTextCityDiscoveryFiltersReturnedClinicsAndFeeToMatchingCityOnly() {
+        createLocation(verifiedDoctorA, "Cheap Pune Clinic", "Kothrud", "Pune", "Maharashtra",
+                "411038", new BigDecimal("100.00"), true, false);
+        createLocation(verifiedDoctorA, "Bombay Alias Clinic", "Colaba", "Bombay", "Maharashtra",
+                "400001", new BigDecimal("500.00"), true, false);
+
+        assertThat(discoveryService.discoverDoctors(null, "Mumbai", null))
+                .singleElement().satisfies(doc -> {
+                    assertThat(doc.doctorId()).isEqualTo(verifiedDoctorA.getId());
+                    assertThat(doc.clinics()).extracting(DoctorDiscoveryResponse.ClinicLocationInfo::clinicName)
+                            .containsExactly("Heart Clinic Mumbai", "Bombay Alias Clinic");
+                    assertThat(doc.startingInClinicFee()).isEqualByComparingTo("500.00");
+                });
+
+        assertThat(discoveryService.discoverDoctors(null, "Bombay", "VIDEO"))
+                .singleElement().satisfies(doc -> {
+                    assertThat(doc.clinics()).extracting(DoctorDiscoveryResponse.ClinicLocationInfo::clinicName)
+                            .containsExactly("Heart Clinic Mumbai", "Bombay Alias Clinic");
+                    assertThat(doc.startingInClinicFee()).isEqualByComparingTo("500.00");
+                });
+    }
+
+    @Test
+    void delhiAndNewDelhiAliasesMatchAndEmptyStateCollectionsReturnEmptySafely() {
+        createLocation(verifiedDoctorA, "Connaught Place Care", "Connaught Place", "New Delhi", "Delhi",
+                "110001", new BigDecimal("700.00"), true, false);
+
+        assertThat(discoveryService.discoverDoctors(null, "Delhi", null))
+                .singleElement().satisfies(doc -> {
+                    assertThat(doc.doctorId()).isEqualTo(verifiedDoctorA.getId());
+                    assertThat(doc.clinics()).extracting(DoctorDiscoveryResponse.ClinicLocationInfo::clinicName)
+                            .containsExactly("Connaught Place Care");
+                });
+
+        var locations = new LocationSearchService(new LgdDistrictDirectory(), new GooglePlacesAutocomplete("", null));
+        var delhiCity = locations.resolveFilter("loc-city-delhi", "CITY", "Delhi", "Delhi", null);
+        var cpArea = locations.resolveFilter("loc-delhi-connaught-place", "AREA", "Connaught Place", "Delhi", "Delhi");
+
+        assertThat(discoveryService.discoverDoctors(null, null, "IN_CLINIC", delhiCity))
+                .singleElement().satisfies(doc -> assertThat(doc.clinics())
+                        .extracting(DoctorDiscoveryResponse.ClinicLocationInfo::clinicName)
+                        .containsExactly("Connaught Place Care"));
+        assertThat(discoveryService.discoverDoctors(null, null, "IN_CLINIC", cpArea))
+                .singleElement().satisfies(doc -> assertThat(doc.clinics())
+                        .extracting(DoctorDiscoveryResponse.ClinicLocationInfo::clinicName)
+                        .containsExactly("Connaught Place Care"));
+
+        assertThat(discoveryService.discoverDoctors(null, null, null,
+                new LocationSearchService.Filter("mumbai", Set.of(), null, null))).isEmpty();
+        assertThat(discoveryService.discoverDoctors(null, null, null,
+                new LocationSearchService.Filter("", Set.of("maharashtra"), null, null))).isEmpty();
+        assertThat(discoveryService.discoverDoctors(null, null, null,
+                new LocationSearchService.Filter("mumbai", Set.of("maharashtra"), null, "   "))).isEmpty();
+    }
+
+    @Test
+    void paginatesPastFiftyDoctorsAndSupportsSearchQueryFiltering() {
+        for (int i = 0; i < 52; i++) {
+            Doctor doc = createDoctor(
+                    "Paged" + i,
+                    i == 51 ? "TargetSearchName" : "Doctor",
+                    cardiology,
+                    VerificationStatus.VERIFIED,
+                    new BigDecimal("400.00"),
+                    5);
+            saveApplication(doc, ApplicationStatus.APPROVED, 157);
+        }
+
+        List<DoctorDiscoveryResponse> pageZero = discoveryService.discoverDoctors(
+                cardiology.getId(), null, null, null, null, 0);
+        List<DoctorDiscoveryResponse> pageOne = discoveryService.discoverDoctors(
+                cardiology.getId(), null, null, null, null, 1);
+
+        assertThat(pageZero).hasSize(DoctorDiscoveryService.MAX_DISCOVERY_RESULTS);
+        assertThat(pageOne).isNotEmpty();
+        assertThat(pageOne).extracting(DoctorDiscoveryResponse::lastName).contains("TargetSearchName");
+
+        assertThat(discoveryService.discoverDoctors(cardiology.getId(), null, null, null, "TargetSearchName", 0))
+                .singleElement()
+                .extracting(DoctorDiscoveryResponse::firstName)
+                .isEqualTo("Paged51");
+
+        assertThatThrownBy(() -> discoveryService.discoverDoctors(null, null, null, null, null, -1))
+                .isInstanceOf(BadRequestException.class);
+        assertThatThrownBy(() -> discoveryService.discoverDoctors(null, null, null, null, "bad\0query", 0))
+                .isInstanceOf(BadRequestException.class);
     }
 
 }
