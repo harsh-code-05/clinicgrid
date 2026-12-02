@@ -54,13 +54,17 @@ public final class ReleaseAttestationGate {
                 throw new IllegalStateException("Database release attestation failed");
             }
 
-            Integer targets = jdbc.queryForObject("""
-                    SELECT count(*) FROM hms_migration.release_target
-                    WHERE database_name = current_database()
-                      AND database_oid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
-                      AND purpose = 'DEPLOYMENT'
+            Integer validTargets = jdbc.queryForObject("""
+                    SELECT CASE WHEN count(*) = 1
+                                 AND count(*) FILTER (
+                                     WHERE database_name = current_database()
+                                       AND database_oid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+                                       AND purpose = 'DEPLOYMENT'
+                                 ) = 1
+                                THEN 1 ELSE 0 END
+                    FROM hms_migration.release_target
                     """, Integer.class);
-            if (!Integer.valueOf(1).equals(targets)) {
+            if (!Integer.valueOf(1).equals(validTargets)) {
                 throw new IllegalStateException("Database release attestation failed");
             }
 
@@ -83,46 +87,62 @@ public final class ReleaseAttestationGate {
             }
             Boolean unsafeRole = jdbc.queryForObject("""
                     SELECT
-                        EXISTS (
-                            SELECT 1
-                            FROM pg_catalog.pg_roles r
-                            WHERE pg_catalog.pg_has_role(current_user, r.oid, 'USAGE')
-                              AND (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole
-                                   OR r.rolreplication OR r.rolbypassrls)
-                        )
+                        NOT has_database_privilege(current_user, current_database(), 'TEMP')
                         OR EXISTS (
                             SELECT 1
                             FROM pg_catalog.pg_roles r
-                            WHERE pg_catalog.pg_has_role(current_user, r.oid, 'SET')
-                              AND (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole
-                                   OR r.rolreplication OR r.rolbypassrls)
-                        )
-                        OR pg_catalog.pg_get_userbyid(d.datdba) = current_user
-                        OR has_database_privilege(current_user, current_database(), 'CREATE')
-                        OR NOT has_database_privilege(current_user, current_database(), 'TEMP')
-                        OR EXISTS (
-                            SELECT 1
-                            FROM pg_catalog.pg_namespace n
-                            WHERE n.nspname NOT LIKE 'pg_%'
-                              AND n.nspname <> 'information_schema'
-                              AND (pg_catalog.pg_has_role(current_user, n.nspowner, 'USAGE')
-                                   OR has_schema_privilege(current_user, n.nspname, 'CREATE'))
-                        )
-                        OR EXISTS (
-                            SELECT 1
-                            FROM pg_catalog.pg_class c
-                            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                            WHERE n.nspname NOT LIKE 'pg_%'
-                              AND n.nspname <> 'information_schema'
-                              AND pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE')
-                        )
-                        OR EXISTS (
-                            SELECT 1
-                            FROM pg_catalog.pg_proc p
-                            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-                            WHERE n.nspname NOT LIKE 'pg_%'
-                              AND n.nspname <> 'information_schema'
-                              AND pg_catalog.pg_has_role(current_user, p.proowner, 'USAGE')
+                            WHERE (r.rolname = current_user
+                                   OR pg_catalog.pg_has_role(current_user, r.oid, 'USAGE')
+                                   OR pg_catalog.pg_has_role(current_user, r.oid, 'SET')
+                                   OR pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER'))
+                              AND (
+                                  r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls
+                                  OR d.datdba = r.oid
+                                  OR has_database_privilege(r.oid, current_database(), 'CREATE')
+                                  OR EXISTS (
+                                      SELECT 1
+                                      FROM pg_catalog.pg_namespace n
+                                      WHERE n.nspname NOT LIKE 'pg!_%' ESCAPE '!'
+                                        AND n.nspname <> 'information_schema'
+                                        AND (n.nspowner = r.oid OR has_schema_privilege(r.oid, n.nspname, 'CREATE'))
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1
+                                      FROM pg_catalog.pg_class c
+                                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                                      WHERE n.nspname NOT LIKE 'pg!_%' ESCAPE '!'
+                                        AND n.nspname <> 'information_schema'
+                                        AND c.relowner = r.oid
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1
+                                      FROM pg_catalog.pg_proc p
+                                      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+                                      WHERE n.nspname NOT LIKE 'pg!_%' ESCAPE '!'
+                                        AND n.nspname <> 'information_schema'
+                                        AND p.proowner = r.oid
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1
+                                      FROM pg_catalog.pg_type t
+                                      JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+                                      WHERE n.nspname NOT LIKE 'pg!_%' ESCAPE '!'
+                                        AND n.nspname <> 'information_schema'
+                                        AND t.typowner = r.oid
+                                  )
+                                  OR has_table_privilege(r.oid, 'hms_migration.release_target', 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                                  OR has_table_privilege(r.oid, 'hms_migration.migration_ledger', 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                                  OR EXISTS (
+                                      SELECT 1
+                                      FROM pg_catalog.pg_attribute a
+                                      WHERE a.attrelid IN ('hms_migration.release_target'::regclass, 'hms_migration.migration_ledger'::regclass)
+                                        AND a.attnum > 0
+                                        AND NOT a.attisdropped
+                                        AND (has_column_privilege(r.oid, a.attrelid, a.attnum, 'INSERT')
+                                             OR has_column_privilege(r.oid, a.attrelid, a.attnum, 'UPDATE')
+                                             OR has_column_privilege(r.oid, a.attrelid, a.attnum, 'REFERENCES'))
+                                  )
+                              )
                         )
                     FROM pg_catalog.pg_database d
                     WHERE d.datname = current_database()

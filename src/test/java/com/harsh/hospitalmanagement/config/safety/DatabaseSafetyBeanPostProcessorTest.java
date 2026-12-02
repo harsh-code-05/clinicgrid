@@ -28,11 +28,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class DatabaseSafetyBeanPostProcessorTest {
 
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final DatabaseSafetyValidatorTest.CleanProcessEnvExtension ISOLATED_ENV_GUARD =
+            new DatabaseSafetyValidatorTest.CleanProcessEnvExtension();
+
     private DatabaseSafetyBeanPostProcessor postProcessor;
 
     @BeforeEach
     void setUp() {
-        postProcessor = new DatabaseSafetyBeanPostProcessor();
+        postProcessor = new DatabaseSafetyBeanPostProcessor(Map::of);
     }
 
     @Test
@@ -637,6 +641,58 @@ class DatabaseSafetyBeanPostProcessorTest {
         assertThatThrownBy(() -> postProcessor.postProcessBeforeInitialization(ds, "dataSource"))
                 .isInstanceOf(DatabaseSafetyException.class)
                 .satisfies(ex -> assertThat(ex.getMessage()).containsAnyOf("CRITICAL SAFETY VIOLATION", "CRITICAL PRODUCTION SAFETY VIOLATION"));
+    }
+
+    @Test
+    @DisplayName("Isolated mode allows matching Hikari jdbcUrl and discrete properties only on 127.0.0.1:<port>")
+    void postProcessorSupportsIsolatedTestModeSafely() {
+        String db = "hms_dev_test_0123456789abcdef0123456789abcdef";
+        Map<String, String> isolatedEnv = Map.of(
+                IsolatedPostgresTestContract.ENV_ENABLED, "true",
+                IsolatedPostgresTestContract.ENV_ISOLATED, "true",
+                IsolatedPostgresTestContract.ENV_PORT, "55434",
+                IsolatedPostgresTestContract.ENV_NONCE, "fedcba9876543210fedcba9876543210",
+                IsolatedPostgresTestContract.ENV_DATABASE, db,
+                IsolatedPostgresTestContract.ENV_OID, "20202",
+                IsolatedPostgresTestContract.ENV_CONFIRM, db + ":20202",
+                IsolatedPostgresTestContract.ENV_USER, "hms_test_role",
+                IsolatedPostgresTestContract.ENV_PASSWORD, "synthetic-fixture"
+        );
+        DatabaseSafetyBeanPostProcessor isolatedPostProcessor = new DatabaseSafetyBeanPostProcessor(() -> isolatedEnv);
+
+        HikariDataSource validUrlDs = new HikariDataSource();
+        validUrlDs.setJdbcUrl("jdbc:postgresql://127.0.0.1:55434/" + db);
+        assertThat(isolatedPostProcessor.postProcessBeforeInitialization(validUrlDs, "dataSource")).isSameAs(validUrlDs);
+
+        HikariDataSource validDiscreteDs = new HikariDataSource();
+        validDiscreteDs.setDataSourceClassName("org.postgresql.ds.PGSimpleDataSource");
+        validDiscreteDs.addDataSourceProperty("databaseName", db);
+        validDiscreteDs.addDataSourceProperty("serverName", "127.0.0.1");
+        validDiscreteDs.addDataSourceProperty("portNumber", "55434");
+        assertThat(isolatedPostProcessor.postProcessBeforeInitialization(validDiscreteDs, "dataSource")).isSameAs(validDiscreteDs);
+
+        HikariDataSource wrongPortDs = new HikariDataSource();
+        wrongPortDs.setDataSourceClassName("org.postgresql.ds.PGSimpleDataSource");
+        wrongPortDs.addDataSourceProperty("databaseName", db);
+        wrongPortDs.addDataSourceProperty("serverName", "127.0.0.1");
+        wrongPortDs.addDataSourceProperty("portNumber", "5433");
+        assertThatThrownBy(() -> isolatedPostProcessor.postProcessBeforeInitialization(wrongPortDs, "dataSource"))
+                .isInstanceOf(DatabaseSafetyException.class);
+
+        HikariDataSource localhostDs = new HikariDataSource();
+        localhostDs.setDataSourceClassName("org.postgresql.ds.PGSimpleDataSource");
+        localhostDs.addDataSourceProperty("databaseName", db);
+        localhostDs.addDataSourceProperty("serverName", "localhost");
+        localhostDs.addDataSourceProperty("portNumber", "55434");
+        assertThatThrownBy(() -> isolatedPostProcessor.postProcessBeforeInitialization(localhostDs, "dataSource"))
+                .isInstanceOf(DatabaseSafetyException.class);
+
+        MockEnvironment prodEnv = new MockEnvironment();
+        prodEnv.setActiveProfiles("prod");
+        isolatedPostProcessor.setEnvironment(prodEnv);
+        assertThatThrownBy(() -> isolatedPostProcessor.postProcessBeforeInitialization(validUrlDs, "dataSource"))
+                .isInstanceOf(DatabaseSafetyException.class)
+                .hasMessageContaining("CRITICAL PRODUCTION SAFETY VIOLATION");
     }
 
     private static DataSource createDummyDataSource(String url) {

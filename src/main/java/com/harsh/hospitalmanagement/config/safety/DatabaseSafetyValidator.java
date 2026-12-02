@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -182,9 +183,47 @@ public final class DatabaseSafetyValidator {
     }
 
     /**
+     * Thread-scoped environment override strictly for safety unit/startup tests in this package.
+     * Outside test scopes this remains null and System.getenv() governs unconditionally.
+     */
+    private static final ThreadLocal<Map<String, String>> TEST_PROCESS_ENV = new ThreadLocal<>();
+
+    static Map<String, String> currentProcessEnv() {
+        Map<String, String> override = TEST_PROCESS_ENV.get();
+        return override != null ? override : System.getenv();
+    }
+
+    static Map<String, String> pushProcessEnvForTest(Map<String, String> env) {
+        Map<String, String> previous = TEST_PROCESS_ENV.get();
+        TEST_PROCESS_ENV.set(env != null ? env : java.util.Collections.emptyMap());
+        return previous;
+    }
+
+    static void restoreProcessEnvForTest(Map<String, String> previous) {
+        if (previous == null) {
+            TEST_PROCESS_ENV.remove();
+        } else {
+            TEST_PROCESS_ENV.set(previous);
+        }
+    }
+
+    static void runWithEnvironmentForTest(Map<String, String> env, Runnable action) {
+        Map<String, String> previous = pushProcessEnvForTest(env);
+        try {
+            action.run();
+        } finally {
+            restoreProcessEnvForTest(previous);
+        }
+    }
+
+    /**
      * Validates an environment configuration for database safety.
      */
     public static void validateEnvironment(ConfigurableEnvironment environment) {
+        validateEnvironment(environment, currentProcessEnv());
+    }
+
+    static void validateEnvironment(ConfigurableEnvironment environment, Map<String, String> processEnv) {
         if (environment == null) {
             return;
         }
@@ -215,10 +254,12 @@ public final class DatabaseSafetyValidator {
             isProduction = true;
         }
 
+        resolveIsolatedContract(processEnv, isProduction);
+
         boolean isH2Mem = url != null && url.startsWith("jdbc:h2:mem:");
 
         if (url != null && !url.trim().isEmpty()) {
-            validateDataSourceUrl(url, isProduction);
+            validateDataSourceUrl(url, isProduction, processEnv);
 
             for (String prop : SCHEMA_ACTION_PROPERTIES) {
                 String val = environment.getProperty(prop);
@@ -227,7 +268,7 @@ public final class DatabaseSafetyValidator {
                 }
             }
         } else if (!isSliceTestWithoutDatabase) {
-            validateDataSourceUrl(url, isProduction);
+            validateDataSourceUrl(url, isProduction, processEnv);
         }
 
         // Verify spring.jpa.generate-ddl is not enabled for PostgreSQL
@@ -256,6 +297,12 @@ public final class DatabaseSafetyValidator {
     }
 
     public static void validateDataSourceUrl(String rawUrl, boolean isProduction) {
+        validateDataSourceUrl(rawUrl, isProduction, currentProcessEnv());
+    }
+
+    static void validateDataSourceUrl(String rawUrl, boolean isProduction, Map<String, String> processEnv) {
+        Optional<IsolatedPostgresTestContract> isolatedContract = resolveIsolatedContract(processEnv, isProduction);
+
         if (rawUrl == null || rawUrl.trim().isEmpty()) {
             throw new DatabaseSafetyException(
                     "Database connection URL is missing. An approved database "
@@ -285,7 +332,7 @@ public final class DatabaseSafetyValidator {
         }
 
         if (normalizedUrl.startsWith("jdbc:postgresql:")) {
-            validatePostgresUrl(normalizedUrl, isProduction);
+            validatePostgresUrl(normalizedUrl, isProduction, isolatedContract);
         } else if (normalizedUrl.startsWith("jdbc:h2:mem:")) {
             validateH2MemUrl(normalizedUrl, decodedUrl);
         } else if (normalizedUrl.startsWith("jdbc:h2:")) {
@@ -300,11 +347,18 @@ public final class DatabaseSafetyValidator {
         }
     }
 
-    private static void validatePostgresUrl(String pgUrl) {
-        validatePostgresUrl(pgUrl, false);
+    static Optional<IsolatedPostgresTestContract> resolveIsolatedContract(Map<String, String> processEnv, boolean isProduction) {
+        try {
+            return IsolatedPostgresTestContract.resolveOptional(processEnv, isProduction);
+        } catch (IllegalArgumentException ex) {
+            throw new DatabaseSafetyException(ex.getMessage(), ex);
+        }
     }
 
-    private static void validatePostgresUrl(String pgUrl, boolean isProduction) {
+    private static void validatePostgresUrl(
+            String pgUrl,
+            boolean isProduction,
+            Optional<IsolatedPostgresTestContract> isolatedContract) {
         if (!pgUrl.startsWith("jdbc:postgresql://")) {
             throw new DatabaseSafetyException(
                     "Malformed PostgreSQL JDBC URL: " + sanitizeUrl(pgUrl) + ". Expected format: jdbc:postgresql://localhost:5433/hms_dev_<name>"
@@ -398,17 +452,7 @@ public final class DatabaseSafetyValidator {
             // Validate Host & Port
             String normalizedHost = host.toLowerCase(Locale.ROOT);
             if (!isProduction) {
-                if (!ALLOWED_PG_HOSTS.contains(normalizedHost)) {
-                    throw new DatabaseSafetyException(
-                            "Database host '" + sanitizeUrl(host) + "' is not permitted. Only local connections ("
-                                    + String.join(", ", ALLOWED_PG_HOSTS) + ") on port " + REQUIRED_PG_PORT + " are permitted."
-                    );
-                }
-                if (port != REQUIRED_PG_PORT) {
-                    throw new DatabaseSafetyException(
-                            "Database port " + port + " is not permitted. Only approved local port " + REQUIRED_PG_PORT + " is permitted."
-                    );
-                }
+                validateNonProdHostAndPort(host, normalizedHost, port, isolatedContract);
             } else {
                 if (isLoopbackHost(normalizedHost)) {
                     throw new DatabaseSafetyException(
@@ -442,11 +486,8 @@ public final class DatabaseSafetyValidator {
             );
         }
 
-        if (!isProduction && !ALLOWED_DB_PATTERN.matcher(dbName).matches()) {
-            throw new DatabaseSafetyException(
-                    "Database name '" + sanitizeUrl(dbName) + "' violates safety constraints. Only disposable databases matching pattern '"
-                            + ALLOWED_DB_PREFIX + "*' are permitted."
-            );
+        if (!isProduction) {
+            validateNonProdDatabaseName(dbName, isolatedContract);
         }
 
         // 4. Runtime driver reflection check (when pgjdbc is loaded) to cross-verify effective driver properties
@@ -473,10 +514,18 @@ public final class DatabaseSafetyValidator {
                                     + sanitizeUrl(effectiveDb) + "'."
                     );
                 }
-                if (!isProduction && !ALLOWED_DB_PATTERN.matcher(effectiveDb.trim()).matches()) {
-                    throw new DatabaseSafetyException(
-                            "PostgreSQL driver resolved effective database to non-allowlisted name: " + sanitizeUrl(effectiveDb)
-                    );
+                if (!isProduction) {
+                    if (isolatedContract.isPresent()) {
+                        if (!isolatedContract.get().database().equals(effectiveDb.trim())) {
+                            throw new DatabaseSafetyException(
+                                    "PostgreSQL driver resolved effective database to non-isolated name: " + sanitizeUrl(effectiveDb)
+                            );
+                        }
+                    } else if (!ALLOWED_DB_PATTERN.matcher(effectiveDb.trim()).matches()) {
+                        throw new DatabaseSafetyException(
+                                "PostgreSQL driver resolved effective database to non-allowlisted name: " + sanitizeUrl(effectiveDb)
+                        );
+                    }
                 }
             }
             if (effectiveHost != null) {
@@ -484,7 +533,13 @@ public final class DatabaseSafetyValidator {
                 for (String effH : effHosts) {
                     String trimmedHost = effH.trim();
                     if (!isProduction) {
-                        if (!ALLOWED_PG_HOSTS.contains(trimmedHost.toLowerCase(Locale.ROOT))) {
+                        if (isolatedContract.isPresent()) {
+                            if (!IsolatedPostgresTestContract.ISOLATED_HOST.equals(trimmedHost)) {
+                                throw new DatabaseSafetyException(
+                                        "PostgreSQL driver resolved effective host to non-isolated destination: " + sanitizeUrl(trimmedHost)
+                                );
+                            }
+                        } else if (!ALLOWED_PG_HOSTS.contains(trimmedHost.toLowerCase(Locale.ROOT))) {
                             throw new DatabaseSafetyException(
                                     "PostgreSQL driver resolved effective host to non-local destination: " + sanitizeUrl(trimmedHost)
                             );
@@ -500,9 +555,10 @@ public final class DatabaseSafetyValidator {
                 }
             }
             if (!isProduction && effectivePortStr != null) {
+                int expectedPort = isolatedContract.map(IsolatedPostgresTestContract::port).orElse(REQUIRED_PG_PORT);
                 try {
                     int parsedPort = Integer.parseInt(effectivePortStr);
-                    if (parsedPort != REQUIRED_PG_PORT) {
+                    if (parsedPort != expectedPort) {
                         throw new DatabaseSafetyException(
                                 "PostgreSQL driver resolved effective port to non-allowlisted port: " + parsedPort
                         );
@@ -522,6 +578,60 @@ public final class DatabaseSafetyValidator {
             }
             String rawMsg = target.getMessage() != null ? target.getMessage() : target.getClass().getSimpleName();
             throw new DatabaseSafetyException("Failed to verify PostgreSQL driver effective properties: " + sanitizeUrl(rawMsg));
+        }
+    }
+
+    private static void validateNonProdHostAndPort(
+            String rawHost,
+            String normalizedHost,
+            int port,
+            Optional<IsolatedPostgresTestContract> isolatedContract) {
+        if (isolatedContract.isPresent()) {
+            IsolatedPostgresTestContract contract = isolatedContract.get();
+            if (!IsolatedPostgresTestContract.ISOLATED_HOST.equals(normalizedHost)) {
+                throw new DatabaseSafetyException(
+                        "Database host '" + sanitizeUrl(rawHost) + "' is not permitted in isolated test mode. Only "
+                                + IsolatedPostgresTestContract.ISOLATED_HOST + " on port " + contract.port() + " is permitted."
+                );
+            }
+            if (port != contract.port()) {
+                throw new DatabaseSafetyException(
+                        "Database port " + port + " is not permitted in isolated test mode. Only attested isolated port "
+                                + contract.port() + " is permitted."
+                );
+            }
+            return;
+        }
+        if (!ALLOWED_PG_HOSTS.contains(normalizedHost)) {
+            throw new DatabaseSafetyException(
+                    "Database host '" + sanitizeUrl(rawHost) + "' is not permitted. Only local connections ("
+                            + String.join(", ", ALLOWED_PG_HOSTS) + ") on port " + REQUIRED_PG_PORT + " are permitted."
+            );
+        }
+        if (port != REQUIRED_PG_PORT) {
+            throw new DatabaseSafetyException(
+                    "Database port " + port + " is not permitted. Only approved local port " + REQUIRED_PG_PORT + " is permitted."
+            );
+        }
+    }
+
+    private static void validateNonProdDatabaseName(
+            String dbName,
+            Optional<IsolatedPostgresTestContract> isolatedContract) {
+        if (isolatedContract.isPresent()) {
+            if (!IsolatedPostgresTestContract.DISPOSABLE_DB_PATTERN.matcher(dbName).matches()
+                    || !isolatedContract.get().database().equals(dbName)) {
+                throw new DatabaseSafetyException(
+                        "Database name '" + sanitizeUrl(dbName) + "' violates isolated test safety constraints. Expected exact attested disposable database."
+                );
+            }
+            return;
+        }
+        if (!ALLOWED_DB_PATTERN.matcher(dbName).matches()) {
+            throw new DatabaseSafetyException(
+                    "Database name '" + sanitizeUrl(dbName) + "' violates safety constraints. Only disposable databases matching pattern '"
+                            + ALLOWED_DB_PREFIX + "*' are permitted."
+            );
         }
     }
 

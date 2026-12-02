@@ -28,7 +28,13 @@ param(
     [string]$MigrationUser,
 
     [Parameter(ParameterSetName = 'Apply')]
-    [string]$PsqlPath = 'psql'
+    [string]$PsqlPath = 'psql',
+
+    [Parameter(ParameterSetName = 'Apply')]
+    [switch]$AllowIsolatedTestPort,
+
+    [Parameter(ParameterSetName = 'Apply')]
+    [string]$ExpectedNonce
 )
 
 Set-StrictMode -Version Latest
@@ -116,21 +122,43 @@ if ($DatabaseName -cnotmatch '\A[a-zA-Z][a-zA-Z0-9_]{0,62}\z' -or
 
 $isLocal = $Mode -ne 'Deployment'
 if ($isLocal) {
-    if ($DbHost -cne '127.0.0.1' -or $Port -ne 5433 -or $ExpectedDatabaseOid -eq 16560) {
-        throw 'Local migration modes require the approved loopback endpoint and a disposable database OID.'
-    }
-    if ($Mode -eq 'Disposable') {
+    if ($AllowIsolatedTestPort -or -not [string]::IsNullOrWhiteSpace($ExpectedNonce)) {
+        if (-not $AllowIsolatedTestPort) {
+            throw 'ExpectedNonce requires -AllowIsolatedTestPort.'
+        }
+        if ($Mode -cne 'Disposable') {
+            throw 'Isolated test port mode is permitted only in Disposable mode.'
+        }
+        if ($DbHost -cne '127.0.0.1' -or $Port -lt 1024 -or $Port -gt 65535 -or $Port -eq 5432 -or $Port -eq 5433 -or $ExpectedDatabaseOid -eq 16560) {
+            throw 'Isolated disposable test migrations require 127.0.0.1, an isolated port in 1024-65535 excluding 5432 and 5433, and a disposable OID.'
+        }
         if ($DatabaseName -cnotmatch '\Ahms_dev_test_[a-f0-9]{32}\z') {
             throw 'Disposable mode requires a unique hms_dev_test_ name with 32 lowercase hex digits.'
         }
+        if ([string]::IsNullOrWhiteSpace($ExpectedNonce) -or $ExpectedNonce -cnotmatch '\A[0-9a-f]{32}\z') {
+            throw 'Isolated disposable test migrations require a 32-character lowercase hex -ExpectedNonce.'
+        }
         $purpose = 'DISPOSABLE_TEST'
     } else {
-        if ($DatabaseName -cnotmatch '\Ahms_dev_[A-Za-z0-9_]+\z' -or $DatabaseName -match '\Ahms_dev_test_') {
-            throw 'LocalDevelopment mode requires an hms_dev_ name outside the reserved test namespace.'
+        if ($DbHost -notin @('127.0.0.1', 'localhost', '::1', '[::1]') -or $Port -ne 5433 -or $ExpectedDatabaseOid -eq 16560) {
+            throw 'Local migration modes require the approved loopback endpoint and a disposable database OID.'
         }
-        $purpose = 'LOCAL_DEVELOPMENT'
+        if ($Mode -eq 'Disposable') {
+            if ($DatabaseName -cnotmatch '\Ahms_dev_test_[a-f0-9]{32}\z') {
+                throw 'Disposable mode requires a unique hms_dev_test_ name with 32 lowercase hex digits.'
+            }
+            $purpose = 'DISPOSABLE_TEST'
+        } else {
+            if ($DatabaseName -cnotmatch '\Ahms_dev_[A-Za-z0-9_]+\z' -or $DatabaseName -match '\Ahms_dev_test_') {
+                throw 'LocalDevelopment mode requires an hms_dev_ name outside the reserved test namespace.'
+            }
+            $purpose = 'LOCAL_DEVELOPMENT'
+        }
     }
 } else {
+    if ($AllowIsolatedTestPort -or -not [string]::IsNullOrWhiteSpace($ExpectedNonce)) {
+        throw 'CRITICAL SAFETY VIOLATION: Isolated test options are strictly forbidden in Deployment mode.'
+    }
     if ($DbHost -cnotmatch '\A(?=.{1,253}\z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*\z' -or
         $DbHost -match '(^|\.)localhost(\.|$)|-pooler\.' -or $DatabaseName -match '\Ahms_dev_' -or
         $MigrationUser -ieq 'postgres') {
@@ -142,6 +170,22 @@ if ($isLocal) {
 $password = [Environment]::GetEnvironmentVariable('HMS_MIGRATION_PASSWORD', 'Process')
 if ([string]::IsNullOrWhiteSpace($password)) {
     throw 'Set the process environment variable HMS_MIGRATION_PASSWORD before applying migrations.'
+}
+
+$isolatedGuardPreflight = ''
+if ($AllowIsolatedTestPort) {
+    $isolatedGuardPreflight = @"
+    IF to_regclass('hms_disposable_guard.guard') IS NULL
+       OR (SELECT array_agg(nonce) FROM (SELECT nonce FROM hms_disposable_guard.guard LIMIT 2) g) IS DISTINCT FROM ARRAY['$ExpectedNonce'] THEN
+        RAISE EXCEPTION 'Isolated test target failed disposable guard nonce attestation';
+    END IF;
+"@
+}
+
+$localLoopbackSql = if ($AllowIsolatedTestPort) {
+    "(inet_server_addr() IS DISTINCT FROM '127.0.0.1'::inet OR inet_client_addr() IS DISTINCT FROM '127.0.0.1'::inet)"
+} else {
+    "(inet_server_addr() NOT IN ('127.0.0.1'::inet, '::1'::inet) OR inet_client_addr() NOT IN ('127.0.0.1'::inet, '::1'::inet))"
 }
 
 $targetPreflight = @'
@@ -159,9 +203,8 @@ BEGIN
        OR (SELECT oid FROM pg_database WHERE datname = current_database()) IS DISTINCT FROM {2}::oid THEN
         RAISE EXCEPTION 'Connected database identity, role, encoding, or PostgreSQL version differs from the confirmed target';
     END IF;
-    IF {0} AND (inet_server_addr() IS DISTINCT FROM '127.0.0.1'::inet
-       OR inet_client_addr() IS DISTINCT FROM '127.0.0.1'::inet OR inet_server_port() IS DISTINCT FROM 5433) THEN
-        RAISE EXCEPTION 'Disposable and local development migrations require 127.0.0.1:5433';
+    IF {0} AND ({6} OR inet_server_port() IS DISTINCT FROM {4}) THEN
+        RAISE EXCEPTION 'Disposable and local development migrations require loopback port {4}';
     END IF;
     IF NOT {0} AND (
          coalesce(inet_server_addr() << '127.0.0.0/8'::inet, false)
@@ -170,6 +213,7 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'Deployment requires a non-loopback TLS PostgreSQL connection';
     END IF;
+{5}
     IF NOT pg_try_advisory_lock(86031920261117001::bigint) THEN
         RAISE EXCEPTION 'An HMS migration runner already holds the database lock';
     END IF;
@@ -182,7 +226,7 @@ CREATE TEMP TABLE hms_expected_migration (
     migration_id text NOT NULL,
     sha256 text NOT NULL
 );
-'@ -f $isLocal.ToString().ToUpperInvariant(), $DatabaseName, $ExpectedDatabaseOid, $MigrationUser
+'@ -f $isLocal.ToString().ToUpperInvariant(), $DatabaseName, $ExpectedDatabaseOid, $MigrationUser, $Port, $isolatedGuardPreflight, $localLoopbackSql
 
 $preflight = @'
 DO $preflight$
@@ -288,8 +332,9 @@ foreach ($step in $steps) { [void]$payload.AppendLine($step.Verify) }
 $psql = Get-Command -Name $PsqlPath -CommandType Application | Select-Object -First 1
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.FileName = $psql.Source
+$psqlHost = $DbHost.Trim('[', ']')
 # Every expanded argument is constrained by the validation above.
-$start.Arguments = "-X -w -v ON_ERROR_STOP=1 --host=$DbHost --port=$Port --username=$MigrationUser --dbname=$DatabaseName --file=-"
+$start.Arguments = "-X -w -v ON_ERROR_STOP=1 --host=$psqlHost --port=$Port --username=$MigrationUser --dbname=$DatabaseName --file=-"
 $start.UseShellExecute = $false
 $start.RedirectStandardInput = $true
 $start.RedirectStandardOutput = $true

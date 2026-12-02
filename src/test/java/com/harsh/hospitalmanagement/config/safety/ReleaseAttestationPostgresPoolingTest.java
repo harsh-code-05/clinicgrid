@@ -215,6 +215,111 @@ class ReleaseAttestationPostgresPoolingTest {
         }
     }
 
+    @Test
+    void noInheritOwnerMembershipAndLedgerTruncateFailClosed() throws SQLException {
+        try (Connection connection = DriverManager.getConnection(url, ADMIN, "");
+             HikariDataSource pool = runtimePool()) {
+            JdbcTemplate admin = pinned(connection);
+            JdbcTemplate runtime = new JdbcTemplate(pool);
+
+            admin.execute("GRANT " + ADMIN + " TO " + RUNTIME + " WITH INHERIT FALSE");
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE " + ADMIN + " FROM " + RUNTIME);
+            }
+
+            admin.execute("GRANT TRUNCATE ON hms_migration.migration_ledger TO " + RUNTIME);
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE TRUNCATE ON hms_migration.migration_ledger FROM " + RUNTIME);
+            }
+
+            admin.execute("GRANT UPDATE (catalog_sha256) ON hms_migration.migration_ledger TO " + RUNTIME);
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE UPDATE (catalog_sha256) ON hms_migration.migration_ledger FROM " + RUNTIME);
+            }
+
+            String helperRole = "hms_attestation_writer_helper";
+            admin.execute("CREATE ROLE " + helperRole + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            admin.execute("GRANT UPDATE ON hms_migration.release_target TO " + helperRole);
+            admin.execute("GRANT " + helperRole + " TO " + RUNTIME + " WITH INHERIT FALSE");
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE " + helperRole + " FROM " + RUNTIME);
+                admin.execute("REVOKE ALL ON hms_migration.release_target FROM " + helperRole);
+                admin.execute("DROP ROLE " + helperRole);
+            }
+
+            String createHelperRole = "hms_attestation_create_helper";
+            admin.execute("CREATE ROLE " + createHelperRole + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            admin.execute("GRANT CREATE ON SCHEMA public TO " + createHelperRole);
+            admin.execute("GRANT " + createHelperRole + " TO " + RUNTIME + " WITH INHERIT FALSE");
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE " + createHelperRole + " FROM " + RUNTIME);
+                admin.execute("REVOKE CREATE ON SCHEMA public FROM " + createHelperRole);
+                admin.execute("DROP ROLE " + createHelperRole);
+            }
+
+            String dbCreateHelperRole = "hms_attestation_db_create_helper";
+            admin.execute("CREATE ROLE " + dbCreateHelperRole + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            admin.execute("DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO " + dbCreateHelperRole + "', current_database()); END $$;");
+            admin.execute("GRANT " + dbCreateHelperRole + " TO " + RUNTIME + " WITH INHERIT FALSE");
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE " + dbCreateHelperRole + " FROM " + RUNTIME);
+                admin.execute("DO $$ BEGIN EXECUTE format('REVOKE CREATE ON DATABASE %I FROM " + dbCreateHelperRole + "', current_database()); END $$;");
+                admin.execute("DROP ROLE " + dbCreateHelperRole);
+            }
+
+            String pgdataHelperRole = "hms_attestation_pgdata_helper";
+            admin.execute("CREATE ROLE " + pgdataHelperRole + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            admin.execute("CREATE SCHEMA pgdata");
+            admin.execute("GRANT CREATE ON SCHEMA pgdata TO " + pgdataHelperRole);
+            admin.execute("GRANT " + pgdataHelperRole + " TO " + RUNTIME + " WITH INHERIT FALSE");
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE " + pgdataHelperRole + " FROM " + RUNTIME);
+                admin.execute("DROP SCHEMA pgdata CASCADE");
+                admin.execute("DROP ROLE " + pgdataHelperRole);
+            }
+
+            String typeOwnerRole = "hms_attestation_type_owner";
+            admin.execute("CREATE ROLE " + typeOwnerRole + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            admin.execute("ALTER TYPE public.hms_attestation_status OWNER TO " + typeOwnerRole);
+            admin.execute("GRANT " + typeOwnerRole + " TO " + RUNTIME + " WITH INHERIT FALSE");
+            try {
+                try (Connection rtConn = pool.getConnection()) {
+                    assertThat(ReleaseAttestationGate.calculateCatalogDigest(pinned(rtConn), digestQuery))
+                            .isEqualTo(expectedDigest);
+                }
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE " + typeOwnerRole + " FROM " + RUNTIME);
+                admin.execute("ALTER TYPE public.hms_attestation_status OWNER TO " + ADMIN);
+                admin.execute("DROP ROLE " + typeOwnerRole);
+            }
+
+            admin.execute("""
+                    INSERT INTO hms_migration.release_target (database_name, database_oid, purpose)
+                    VALUES ('hms_extra_target', 999999, 'DISPOSABLE_TEST')
+                    """);
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("DELETE FROM hms_migration.release_target WHERE database_name = 'hms_extra_target'");
+            }
+        }
+    }
+
     private static void verifyFixture(JdbcTemplate admin, String database, long databaseOid, int port, String nonce) {
         Boolean identityVerified = admin.queryForObject("""
                 SELECT current_database() = ? AND d.oid::bigint = ?

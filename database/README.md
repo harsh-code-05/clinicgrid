@@ -54,9 +54,22 @@ as a legacy fallback when the primary setting is absent.
 `ReleaseAttestationGate` runs during application-context refresh under `prod`
 and blocks startup if the resolved expected OID is missing, invalid, or differs
 from the connected database's OID. The gate also verifies database identity, a
-single `DEPLOYMENT` release target, all nine ordered migration IDs and checksums,
+single `DEPLOYMENT` release target, all ten ordered migration IDs and checksums,
 and the final catalog digest. Missing, partial, or mismatched attestation
 prevents the application from serving HTTP traffic. Attestation runs no migrations.
+
+#### Coordinated v9 to v10 (`DISCO-03`) cutover and rollback recovery
+
+Both v9 (`nine` ordered ledger entries) and v10 (`ten` ordered ledger entries) binaries enforce an exact ledger/catalog match at `ReleaseAttestationGate` startup:
+
+1. **Before running `-OnlyVersion 10` (`DISCO-03`)**: Take a Neon branch or snapshot backup. Confirm `hms_app_prod` retains runtime `SELECT`/`INSERT`/`UPDATE`/`DELETE` on `public` and `SELECT`/`USAGE`/`TEMP` on `hms_migration`/DB (`deploy-neon-migrations.ps1 -OnlyVersion 10` enforces runtime-role preflight before committing).
+2. **Zero-downtime cutover**: Keep already-running v9 Render containers alive while `-OnlyVersion 10` commits `practice_lgd_district_code` (nullable, backward-compatible with running v9 SQL). Then trigger the Render v10 deploy; Render routes traffic only after `/api/health` (`ReleaseAttestationGate` + Hibernate `validate`) succeeds. Do **not** restart v9 containers once v10 commits unless rolling back the database first.
+3. **Emergency v10 → v9 database recovery**: If a v10 deploy fails health checks and rollback to the v9 binary is required, **stop all v10 application writers / enter maintenance mode first** so no concurrent v10 transactions can write `practice_lgd_district_code`, then either restore the pre-cutover Neon snapshot or run `database/reconciliation-deployment/recover-disco-03-to-v9.sql` against the reviewed direct Neon endpoint with verified TLS and explicit target variables (`PGSSLMODE=verify-full psql -h <direct-neon-endpoint> -p 5432 -U <migration_user> -d <database_name> -X -w -v ON_ERROR_STOP=1 -v expected_db=<db> -v expected_oid=<oid> -f database/reconciliation-deployment/recover-disco-03-to-v9.sql`, plus `PGSSLROOTCERT=<path-to-ca>` if required by your environment) **before** restarting the v9 binary. The recovery script uses `READ COMMITTED`, acquires the HMS migration advisory lock (`86031920261117001`) plus `ACCESS EXCLUSIVE` locks on `hms_migration.release_target`, `hms_migration.migration_ledger`, and `public.doctor_applications` before validating caller `expected_db`/`expected_oid`, `release_target` (`DEPLOYMENT`), and ledger entries `1..10`, fails closed whenever any populated `practice_lgd_district_code` row exists, drops the DISCO-03 constraint/column, removes ledger version `10`, and verifies `pg_temp.hms_catalog_digest()` equals version `9`'s recorded `catalog_sha256`.
+
+#### Legacy Google-account linking & password revocation runbook
+
+1. Unlinked password accounts are never auto-linked by email during Google sign-in. Sign in with email/password first, call `POST /api/auth/google-link/authorize` (CSRF + password verification) to mint a short-lived same-session linking intent, and then complete `/oauth2/authorization/google`.
+2. For previously linked dual-credential accounts converting to Google-only sign-in, sign in with Google (`GooglePrincipal`) and call `POST /api/auth/revoke-password` (with valid CSRF). This clears the stored password hash (`users.password = NULL`), rotates the caller's session, revokes tracked password sessions/WebSockets immediately, and causes any remaining password sessions across instances to fail closed on their next request.
 
 Ordinary local development and H2 tests outside the `prod` profile do not use
 this deployment attestation or require the deployment OID setting. Opt-in local
@@ -93,7 +106,7 @@ Use `spring.jpa.hibernate.ddl-auto=validate` after approved migrations. See [loc
 
 # APPT-CANCEL-01 Appointment Cancellation Workflow
 
-`database/appt-cancel-01-workflow.sql` is a standalone, apply-once PostgreSQL 18.1+ migration for `public.appointments`. Do not modify `database/reconciliation-deployment/*` (those scripts remain pinned to the prior reconciled baseline) and do not run migrations against the live database without an approved deployment window and backup.
+`database/appt-cancel-01-workflow.sql` is a standalone, apply-once PostgreSQL 18.1+ migration for `public.appointments`. Do not modify existing v1–v9 reconciliation scripts under `database/reconciliation-deployment/*` (except emergency rollback script `recover-disco-03-to-v9.sql` documented above), and do not run migrations against the live database without an approved deployment window and backup.
 
 1. Run a fail-closed rehearsal on a disposable PostgreSQL database after the existing baseline schema is installed:
    - `psql -h localhost -p 5433 -U postgres -d <disposable_db> -X -w -v ON_ERROR_STOP=1 -f .\database\appt-cancel-01-workflow.sql`

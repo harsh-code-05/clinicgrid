@@ -6,7 +6,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.mock.env.MockEnvironment;
 
+import java.util.HashMap;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -14,6 +16,27 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class DatabaseSafetyValidatorTest {
+
+    static final class CleanProcessEnvExtension
+            implements org.junit.jupiter.api.extension.BeforeEachCallback,
+            org.junit.jupiter.api.extension.AfterEachCallback {
+        private static final org.junit.jupiter.api.extension.ExtensionContext.Namespace NS =
+                org.junit.jupiter.api.extension.ExtensionContext.Namespace.create(CleanProcessEnvExtension.class);
+
+        @Override
+        public void beforeEach(org.junit.jupiter.api.extension.ExtensionContext context) {
+            context.getStore(NS).put("prev", DatabaseSafetyValidator.pushProcessEnvForTest(Map.of()));
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public void afterEach(org.junit.jupiter.api.extension.ExtensionContext context) {
+            DatabaseSafetyValidator.restoreProcessEnvForTest(context.getStore(NS).remove("prev", Map.class));
+        }
+    }
+
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final CleanProcessEnvExtension ISOLATED_ENV_GUARD = new CleanProcessEnvExtension();
 
     @Nested
     @DisplayName("Datasource URL Validation")
@@ -473,6 +496,95 @@ class DatabaseSafetyValidatorTest {
             assertThatThrownBy(() -> DatabaseSafetyValidator.validateDataSourceUrl(neonUrl, false))
                     .isInstanceOf(DatabaseSafetyException.class)
                     .hasMessageContaining("Database host");
+        }
+
+        private static Map<String, String> validIsolatedEnv() {
+            String db = "hms_dev_test_0123456789abcdef0123456789abcdef";
+            String oid = "20202";
+            return new HashMap<>(Map.of(
+                    IsolatedPostgresTestContract.ENV_ENABLED, "true",
+                    IsolatedPostgresTestContract.ENV_ISOLATED, "true",
+                    IsolatedPostgresTestContract.ENV_PORT, "55434",
+                    IsolatedPostgresTestContract.ENV_NONCE, "fedcba9876543210fedcba9876543210",
+                    IsolatedPostgresTestContract.ENV_DATABASE, db,
+                    IsolatedPostgresTestContract.ENV_OID, oid,
+                    IsolatedPostgresTestContract.ENV_CONFIRM, db + ":" + oid,
+                    IsolatedPostgresTestContract.ENV_USER, "hms_test_role",
+                    IsolatedPostgresTestContract.ENV_PASSWORD, "synthetic-fixture"
+            ));
+        }
+
+        @Test
+        @DisplayName("Isolated mode accepts exact 127.0.0.1, isolated port, and disposable DB in non-production")
+        void acceptExactIsolatedTarget() {
+            String url = "jdbc:postgresql://127.0.0.1:55434/hms_dev_test_0123456789abcdef0123456789abcdef";
+            assertThatCode(() -> DatabaseSafetyValidator.validateDataSourceUrl(url, false, validIsolatedEnv()))
+                    .doesNotThrowAnyException();
+        }
+
+        @Test
+        @DisplayName("Isolated mode cannot run in production even with valid non-prod isolated env vars")
+        void rejectIsolatedModeInProduction() {
+            String isolatedUrl = "jdbc:postgresql://127.0.0.1:55434/hms_dev_test_0123456789abcdef0123456789abcdef";
+            String neonUrl = "jdbc:postgresql://ep-round-flower-12345.us-east-2.aws.neon.tech:5432/neondb?sslmode=require";
+
+            assertThatThrownBy(() -> DatabaseSafetyValidator.validateDataSourceUrl(isolatedUrl, true, validIsolatedEnv()))
+                    .isInstanceOf(DatabaseSafetyException.class)
+                    .hasMessageContaining("CRITICAL PRODUCTION SAFETY VIOLATION");
+            assertThatThrownBy(() -> DatabaseSafetyValidator.validateDataSourceUrl(neonUrl, true, validIsolatedEnv()))
+                    .isInstanceOf(DatabaseSafetyException.class)
+                    .hasMessageContaining("CRITICAL PRODUCTION SAFETY VIOLATION");
+
+            MockEnvironment prodEnv = new MockEnvironment();
+            prodEnv.setActiveProfiles("prod");
+            prodEnv.setProperty("spring.datasource.url", neonUrl);
+            assertThatThrownBy(() -> DatabaseSafetyValidator.validateEnvironment(prodEnv, validIsolatedEnv()))
+                    .isInstanceOf(DatabaseSafetyException.class)
+                    .hasMessageContaining("CRITICAL PRODUCTION SAFETY VIOLATION");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"5432", "5433", "1023", "65536"})
+        @DisplayName("Isolated mode rejects ports 5432, 5433, and out-of-range ports")
+        void rejectForbiddenIsolatedPorts(String port) {
+            Map<String, String> env = validIsolatedEnv();
+            env.put(IsolatedPostgresTestContract.ENV_PORT, port);
+            String url = "jdbc:postgresql://127.0.0.1:" + port + "/hms_dev_test_0123456789abcdef0123456789abcdef";
+            assertThatThrownBy(() -> DatabaseSafetyValidator.validateDataSourceUrl(url, false, env))
+                    .isInstanceOf(DatabaseSafetyException.class);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "jdbc:postgresql://localhost:55434/hms_dev_test_0123456789abcdef0123456789abcdef",
+                "jdbc:postgresql://[::1]:55434/hms_dev_test_0123456789abcdef0123456789abcdef",
+                "jdbc:postgresql://10.0.0.1:55434/hms_dev_test_0123456789abcdef0123456789abcdef",
+                "jdbc:postgresql://127.0.0.1:5433/hms_dev_test_0123456789abcdef0123456789abcdef",
+                "jdbc:postgresql://127.0.0.1:55435/hms_dev_test_0123456789abcdef0123456789abcdef",
+                "jdbc:postgresql://127.0.0.1:55434/hms_dev_local",
+                "jdbc:postgresql://127.0.0.1:55434/hms_dev_test_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        })
+        @DisplayName("Isolated mode rejects non-127.0.0.1 hosts, mismatched ports (including 5433), and wrong DB names")
+        void rejectMismatchedTargetUnderIsolatedMode(String badUrl) {
+            assertThatThrownBy(() -> DatabaseSafetyValidator.validateDataSourceUrl(badUrl, false, validIsolatedEnv()))
+                    .isInstanceOf(DatabaseSafetyException.class);
+        }
+
+        @Test
+        @DisplayName("Default mode without isolated flags still strictly rejects port 5434 and preserves production rules")
+        void defaultModeStillRejects5434AndPreservesProductionRules() {
+            assertThatThrownBy(() -> DatabaseSafetyValidator.validateDataSourceUrl(
+                    "jdbc:postgresql://127.0.0.1:5434/hms_dev_test_0123456789abcdef0123456789abcdef",
+                    false,
+                    Map.of()))
+                    .isInstanceOf(DatabaseSafetyException.class)
+                    .hasMessageContaining("5433");
+
+            assertThatCode(() -> DatabaseSafetyValidator.validateDataSourceUrl(
+                    "jdbc:postgresql://ep-round-flower-12345.us-east-2.aws.neon.tech:5432/neondb?sslmode=require",
+                    true,
+                    Map.of()))
+                    .doesNotThrowAnyException();
         }
     }
 }

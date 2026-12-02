@@ -21,7 +21,10 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * PriorityOrdered BeanPostProcessor that intercepts DataSource and EntityManagerFactory beans
@@ -34,8 +37,41 @@ import java.util.Properties;
  */
 public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, PriorityOrdered, EnvironmentAware {
 
+    @FunctionalInterface
+    interface IsolatedLiveAttestor {
+        void verify(DataSource dataSource, IsolatedPostgresTestContract contract);
+    }
+
     private static final Logger log = LoggerFactory.getLogger(DatabaseSafetyBeanPostProcessor.class);
     private Environment environment;
+    private final Supplier<Map<String, String>> processEnvSupplier;
+    private final IsolatedLiveAttestor isolatedLiveAttestor;
+    private final Set<DataSource> attestedIsolatedDataSources =
+            Collections.newSetFromMap(new IdentityHashMap<>());
+
+    public DatabaseSafetyBeanPostProcessor() {
+        this(DatabaseSafetyValidator::currentProcessEnv,
+                (dataSource, contract) -> contract.verifyLiveTarget(dataSource));
+    }
+
+    DatabaseSafetyBeanPostProcessor(Supplier<Map<String, String>> processEnvSupplier) {
+        this(processEnvSupplier, (dataSource, contract) -> contract.verifyLiveTarget(dataSource));
+    }
+
+    DatabaseSafetyBeanPostProcessor(
+            Supplier<Map<String, String>> processEnvSupplier,
+            IsolatedLiveAttestor isolatedLiveAttestor) {
+        this.processEnvSupplier = processEnvSupplier != null
+                ? processEnvSupplier : DatabaseSafetyValidator::currentProcessEnv;
+        this.isolatedLiveAttestor = isolatedLiveAttestor != null
+                ? isolatedLiveAttestor
+                : (dataSource, contract) -> contract.verifyLiveTarget(dataSource);
+    }
+
+    private Map<String, String> currentProcessEnv() {
+        Map<String, String> env = processEnvSupplier.get();
+        return env != null ? env : Collections.emptyMap();
+    }
 
     @Override
     public void setEnvironment(Environment environment) {
@@ -81,10 +117,44 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
     public Object postProcessAfterInitialization(Object bean, String beanName) throws BeansException {
         if (bean instanceof DataSource dataSource) {
             validateDataSourceBean(dataSource, beanName);
+            verifyIsolatedDataSourceLiveIfApplicable(dataSource, beanName);
         } else if (bean instanceof LocalContainerEntityManagerFactoryBean emf) {
             validateEntityManagerFactoryBean(emf, beanName);
         }
         return bean;
+    }
+
+    private void verifyIsolatedDataSourceLiveIfApplicable(DataSource dataSource, String beanName) {
+        if (dataSource == null) {
+            return;
+        }
+        boolean prod = isProduction();
+        Map<String, String> processEnv = currentProcessEnv();
+        Optional<IsolatedPostgresTestContract> isolatedContract =
+                DatabaseSafetyValidator.resolveIsolatedContract(processEnv, prod);
+        if (prod || isolatedContract.isEmpty() || isH2MemDataSource(dataSource)) {
+            return;
+        }
+        synchronized (attestedIsolatedDataSources) {
+            if (attestedIsolatedDataSources.contains(dataSource)) {
+                return;
+            }
+            try {
+                isolatedLiveAttestor.verify(dataSource, isolatedContract.get());
+                attestedIsolatedDataSources.add(dataSource);
+            } catch (DatabaseSafetyException dse) {
+                throw dse;
+            } catch (RuntimeException ex) {
+                throw new DatabaseSafetyException(
+                        "Failed live isolated PostgreSQL attestation for bean '" + beanName + "': "
+                                + ex.getMessage(), ex);
+            }
+        }
+    }
+
+    private boolean isH2MemDataSource(DataSource ds) {
+        String resolvedUrl = resolveUrlRecursively(ds, new IdentityHashMap<>());
+        return resolvedUrl != null && resolvedUrl.startsWith("jdbc:h2:mem:");
     }
 
     private void validateDataSourceBean(DataSource dataSource, String beanName) {
@@ -95,6 +165,11 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
         if (dataSource == null) {
             return;
         }
+        boolean prod = isProduction();
+        Map<String, String> processEnv = currentProcessEnv();
+        Optional<IsolatedPostgresTestContract> isolatedContract =
+                DatabaseSafetyValidator.resolveIsolatedContract(processEnv, prod);
+
         if (visited.containsKey(dataSource)) {
             throw new DatabaseSafetyException(
                     "CRITICAL DATABASE SAFETY VIOLATION: Circular DataSource reference detected for bean '" + beanName
@@ -104,13 +179,19 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
         visited.put(dataSource, Boolean.TRUE);
 
         if (dataSource instanceof HikariDataSource hikari) {
-            validateHikariDataSource(hikari, beanName, visited);
+            validateHikariDataSource(hikari, beanName, visited, prod, processEnv, isolatedContract);
         } else {
-            validateGenericDataSource(dataSource, beanName, visited);
+            validateGenericDataSource(dataSource, beanName, visited, prod, processEnv);
         }
     }
 
-    private void validateHikariDataSource(HikariDataSource hikari, String beanName, Map<DataSource, Boolean> visited) {
+    private void validateHikariDataSource(
+            HikariDataSource hikari,
+            String beanName,
+            Map<DataSource, Boolean> visited,
+            boolean prod,
+            Map<String, String> processEnv,
+            Optional<IsolatedPostgresTestContract> isolatedContract) {
         Properties dsProps = hikari.getDataSourceProperties();
 
         // 1. Inspect all Hikari dataSourceProperties for any reference to forbidden production database
@@ -139,7 +220,7 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
         // 3. Check for dataSourceClassName configuration (Hikari prioritizes dataSourceClassName over jdbcUrl)
         String dsClassName = hikari.getDataSourceClassName();
         if (dsClassName != null && !dsClassName.trim().isEmpty()) {
-            validateHikariDataSourceClassProperties(hikari, beanName, dsClassName, dsProps);
+            validateHikariDataSourceClassProperties(hikari, beanName, dsClassName, dsProps, prod, processEnv, isolatedContract);
             return;
         }
 
@@ -148,14 +229,14 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
         if (jdbcUrl != null && !jdbcUrl.trim().isEmpty()) {
             log.debug("DatabaseSafetyBeanPostProcessor: intercepting HikariDataSource '{}' with URL '{}'",
                     beanName, DatabaseSafetyValidator.sanitizeUrl(jdbcUrl));
-            DatabaseSafetyValidator.validateDataSourceUrl(jdbcUrl, isProduction());
+            DatabaseSafetyValidator.validateDataSourceUrl(jdbcUrl, prod, processEnv);
 
             // If dataSourceProperties are also present, ensure they do not specify conflicting destination
             if (dsProps != null && !dsProps.isEmpty()) {
                 checkForConflictingProperties(dsProps, beanName);
                 List<String> propUrls = extractAllUrlsFromProperties(dsProps);
                 for (String u : propUrls) {
-                    DatabaseSafetyValidator.validateDataSourceUrl(u, isProduction());
+                    DatabaseSafetyValidator.validateDataSourceUrl(u, prod, processEnv);
                 }
                 boolean hasDiscrete = hasDiscreteProperties(dsProps);
                 if (hasDiscrete || !propUrls.isEmpty()) {
@@ -176,7 +257,7 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
             boolean hasDiscrete = hasDiscreteProperties(dsProps);
 
             for (String u : urlProps) {
-                DatabaseSafetyValidator.validateDataSourceUrl(u, isProduction());
+                DatabaseSafetyValidator.validateDataSourceUrl(u, prod, processEnv);
             }
 
             if (hasDiscrete && !urlProps.isEmpty()) {
@@ -192,7 +273,7 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
             }
 
             if (hasDiscrete) {
-                validateDiscreteProperties(beanName, dsProps, isProduction());
+                validateDiscreteProperties(beanName, dsProps, prod, processEnv, isolatedContract);
                 return;
             }
         }
@@ -203,7 +284,14 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
         );
     }
 
-    private void validateHikariDataSourceClassProperties(HikariDataSource hikari, String beanName, String dsClassName, Properties dsProps) {
+    private void validateHikariDataSourceClassProperties(
+            HikariDataSource hikari,
+            String beanName,
+            String dsClassName,
+            Properties dsProps,
+            boolean prod,
+            Map<String, String> processEnv,
+            Optional<IsolatedPostgresTestContract> isolatedContract) {
         if (dsProps == null || dsProps.isEmpty()) {
             throw new DatabaseSafetyException(
                     "HikariDataSource bean '" + beanName + "' specifies dataSourceClassName '" + dsClassName
@@ -218,7 +306,7 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
 
         // Validate all urls in dataSourceProperties if present (prevent override bypass via pgjdbc setUrl/setURL)
         for (String u : urlProps) {
-            DatabaseSafetyValidator.validateDataSourceUrl(u, isProduction());
+            DatabaseSafetyValidator.validateDataSourceUrl(u, prod, processEnv);
         }
 
         // Reject ambiguous/conflicting destination configuration in dataSourceProperties
@@ -232,7 +320,7 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
         }
 
         if (hasDiscrete) {
-            validateDiscreteProperties(beanName, dsProps, isProduction());
+            validateDiscreteProperties(beanName, dsProps, prod, processEnv, isolatedContract);
         } else if (urlProps.isEmpty()) {
             throw new DatabaseSafetyException(
                     "HikariDataSource bean '" + beanName + "' specifies dataSourceClassName '" + dsClassName
@@ -385,7 +473,12 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
         return false;
     }
 
-    private void validateDiscreteProperties(String beanName, Properties dsProps, boolean isProduction) {
+    private void validateDiscreteProperties(
+            String beanName,
+            Properties dsProps,
+            boolean isProduction,
+            Map<String, String> processEnv,
+            Optional<IsolatedPostgresTestContract> isolatedContract) {
         String dbName = getPropertyIgnoreCase(dsProps, "databaseName", "PGDBNAME", "database");
         if (dbName == null || dbName.trim().isEmpty()) {
             throw new DatabaseSafetyException(
@@ -398,10 +491,20 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
                             + DatabaseSafetyValidator.FORBIDDEN_DATABASE_NAME + "'. Bean: " + beanName
             );
         }
-        if (!isProduction && !DatabaseSafetyValidator.ALLOWED_DB_PATTERN.matcher(dbName.trim()).matches()) {
-            throw new DatabaseSafetyException(
-                    "HikariDataSource databaseName '" + dbName + "' violates safety constraints. Bean: " + beanName
-            );
+        if (!isProduction) {
+            String trimmedDb = dbName.trim();
+            if (isolatedContract.isPresent()) {
+                if (!IsolatedPostgresTestContract.DISPOSABLE_DB_PATTERN.matcher(trimmedDb).matches()
+                        || !isolatedContract.get().database().equals(trimmedDb)) {
+                    throw new DatabaseSafetyException(
+                            "HikariDataSource databaseName '" + dbName + "' violates isolated test safety constraints. Bean: " + beanName
+                    );
+                }
+            } else if (!DatabaseSafetyValidator.ALLOWED_DB_PATTERN.matcher(trimmedDb).matches()) {
+                throw new DatabaseSafetyException(
+                        "HikariDataSource databaseName '" + dbName + "' violates safety constraints. Bean: " + beanName
+                );
+            }
         }
 
         // Host validation (singular or plural)
@@ -416,7 +519,7 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
 
         List<String> validatedHosts = new ArrayList<>();
         if (serverName != null && !serverName.trim().isEmpty()) {
-            validateSingleHost(beanName, serverName.trim(), isProduction);
+            validateSingleHost(beanName, serverName.trim(), isProduction, isolatedContract);
             validatedHosts.add(serverName.trim());
         }
         if (serverNames != null && !serverNames.trim().isEmpty()) {
@@ -437,7 +540,7 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
                                     + serverNames + "'. Bean: " + beanName
                     );
                 }
-                validateSingleHost(beanName, h.trim(), isProduction);
+                validateSingleHost(beanName, h.trim(), isProduction, isolatedContract);
                 validatedHosts.add(h.trim());
             }
         }
@@ -454,7 +557,7 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
 
         List<String> validatedPorts = new ArrayList<>();
         if (portStr != null && !portStr.trim().isEmpty()) {
-            validateSinglePort(beanName, portStr.trim(), isProduction);
+            validateSinglePort(beanName, portStr.trim(), isProduction, isolatedContract);
             validatedPorts.add(portStr.trim());
         }
         if (portNumbers != null && !portNumbers.trim().isEmpty()) {
@@ -466,7 +569,7 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
                                     + portNumbers + "'. Bean: " + beanName
                     );
                 }
-                validateSinglePort(beanName, p.trim(), isProduction);
+                validateSinglePort(beanName, p.trim(), isProduction, isolatedContract);
                 validatedPorts.add(p.trim());
             }
         }
@@ -475,13 +578,17 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
         String effectivePort = validatedPorts.isEmpty() ? "5432" : validatedPorts.get(0);
         for (String h : validatedHosts) {
             String effectiveUrl = "jdbc:postgresql://" + h + ":" + effectivePort + "/" + dbName.trim();
-            DatabaseSafetyValidator.validateDataSourceUrl(effectiveUrl, isProduction);
+            DatabaseSafetyValidator.validateDataSourceUrl(effectiveUrl, isProduction, processEnv);
         }
         String compositeUrl = "jdbc:postgresql://" + String.join(",", validatedHosts) + ":" + effectivePort + "/" + dbName.trim();
-        DatabaseSafetyValidator.validateDataSourceUrl(compositeUrl, isProduction);
+        DatabaseSafetyValidator.validateDataSourceUrl(compositeUrl, isProduction, processEnv);
     }
 
-    private void validateSingleHost(String beanName, String host, boolean isProduction) {
+    private void validateSingleHost(
+            String beanName,
+            String host,
+            boolean isProduction,
+            Optional<IsolatedPostgresTestContract> isolatedContract) {
         if (host == null || host.trim().isEmpty()) {
             throw new DatabaseSafetyException("HikariDataSource server host cannot be empty. Bean: " + beanName);
         }
@@ -509,7 +616,14 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
         }
 
         if (!isProduction) {
-            if (!DatabaseSafetyValidator.ALLOWED_PG_HOSTS.contains(cleanHost.toLowerCase(Locale.ROOT))) {
+            if (isolatedContract.isPresent()) {
+                if (!IsolatedPostgresTestContract.ISOLATED_HOST.equals(cleanHost)) {
+                    throw new DatabaseSafetyException(
+                            "HikariDataSource server host '" + DatabaseSafetyValidator.sanitizeUrl(cleanHost)
+                                    + "' is not permitted in isolated test mode. Bean: " + beanName
+                    );
+                }
+            } else if (!DatabaseSafetyValidator.ALLOWED_PG_HOSTS.contains(cleanHost.toLowerCase(Locale.ROOT))) {
                 throw new DatabaseSafetyException(
                         "HikariDataSource server host '" + DatabaseSafetyValidator.sanitizeUrl(cleanHost) + "' is not permitted. Bean: " + beanName
                 );
@@ -524,21 +638,35 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
         }
     }
 
-    private void validateSinglePort(String beanName, String portStr, boolean isProduction) {
+    private void validateSinglePort(
+            String beanName,
+            String portStr,
+            boolean isProduction,
+            Optional<IsolatedPostgresTestContract> isolatedContract) {
         try {
             int port = Integer.parseInt(portStr.trim());
-            if (!isProduction && port != DatabaseSafetyValidator.REQUIRED_PG_PORT) {
-                throw new DatabaseSafetyException(
-                        "HikariDataSource port " + port + " is not permitted. Approved local port is "
-                                + DatabaseSafetyValidator.REQUIRED_PG_PORT + ". Bean: " + beanName
-                );
+            if (!isProduction) {
+                int expectedPort = isolatedContract
+                        .map(IsolatedPostgresTestContract::port)
+                        .orElse(DatabaseSafetyValidator.REQUIRED_PG_PORT);
+                if (port != expectedPort) {
+                    throw new DatabaseSafetyException(
+                            "HikariDataSource port " + port + " is not permitted. Approved local port is "
+                                    + expectedPort + ". Bean: " + beanName
+                    );
+                }
             }
         } catch (NumberFormatException e) {
             throw new DatabaseSafetyException("Invalid port in HikariDataSource: " + portStr, e);
         }
     }
 
-    private void validateGenericDataSource(DataSource dataSource, String beanName, Map<DataSource, Boolean> visited) {
+    private void validateGenericDataSource(
+            DataSource dataSource,
+            String beanName,
+            Map<DataSource, Boolean> visited,
+            boolean prod,
+            Map<String, String> processEnv) {
         // 1. If it's a wrapper, proxy, or embedded DataSource, unwrap the target and validate recursively
         DataSource unwrapped = unwrapDataSource(dataSource);
         if (unwrapped != null && unwrapped != dataSource) {
@@ -552,7 +680,7 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
         if (resolvedUrl != null) {
             log.debug("DatabaseSafetyBeanPostProcessor: intercepting generic DataSource '{}' with URL '{}'",
                     beanName, DatabaseSafetyValidator.sanitizeUrl(resolvedUrl));
-            DatabaseSafetyValidator.validateDataSourceUrl(resolvedUrl, isProduction());
+            DatabaseSafetyValidator.validateDataSourceUrl(resolvedUrl, prod, processEnv);
         } else {
             // Fail closed: reject unresolvable datasource targets; no class-name heuristics permitted
             throw new DatabaseSafetyException(
@@ -685,6 +813,9 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
             String resolvedUrl = resolveUrlRecursively(ds, new IdentityHashMap<>());
             if (resolvedUrl != null && resolvedUrl.startsWith("jdbc:h2:mem:")) {
                 isH2Mem = true;
+            }
+            if (!isH2Mem) {
+                verifyIsolatedDataSourceLiveIfApplicable(ds, beanName + ".dataSource");
             }
         }
 

@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # HMS Phase 2B — Neon Production Database Migration Script
 # Applies the reviewed canonical HMS schema to an explicitly confirmed Neon PostgreSQL target.
 # ==============================================================================
@@ -341,6 +341,113 @@ END;
 $grants$;
 '@ -f $ApplicationUser
 
+# Shared least-privilege attestation verification matching ReleaseAttestationGate
+$runtimeRoleVerification = @'
+DO $runtime_role_verify$
+DECLARE
+    tbl record;
+    seq record;
+BEGIN
+    IF NOT has_database_privilege('{0}', current_database(), 'CONNECT')
+       OR NOT has_database_privilege('{0}', current_database(), 'TEMP')
+       OR has_database_privilege('{0}', current_database(), 'CREATE')
+       OR NOT has_schema_privilege('{0}', 'public', 'USAGE')
+       OR NOT has_schema_privilege('{0}', 'hms_migration', 'USAGE')
+       OR NOT has_table_privilege('{0}', 'hms_migration.release_target', 'SELECT')
+       OR NOT has_table_privilege('{0}', 'hms_migration.migration_ledger', 'SELECT')
+       OR has_table_privilege('{0}', 'hms_migration.release_target', 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+       OR has_table_privilege('{0}', 'hms_migration.migration_ledger', 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+       OR EXISTS (
+           SELECT 1 FROM pg_catalog.pg_roles r
+           WHERE (r.rolname = '{0}'
+                  OR pg_catalog.pg_has_role('{0}', r.oid, 'USAGE')
+                  OR pg_catalog.pg_has_role('{0}', r.oid, 'SET')
+                  OR pg_catalog.pg_has_role('{0}', r.oid, 'MEMBER'))
+             AND (
+                 r.rolsuper
+                 OR r.rolcreatedb
+                 OR r.rolcreaterole
+                 OR r.rolreplication
+                 OR r.rolbypassrls
+                 OR EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_database d
+                     WHERE d.datname = current_database()
+                       AND (d.datdba = r.oid
+                            OR has_database_privilege(r.oid, current_database(), 'CREATE'))
+                 )
+                 OR EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_namespace n
+                     WHERE n.nspname NOT LIKE 'pg!_%' ESCAPE '!'
+                       AND n.nspname <> 'information_schema'
+                       AND (n.nspowner = r.oid
+                            OR has_schema_privilege(r.oid, n.nspname, 'CREATE'))
+                 )
+                 OR EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_class c
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname NOT LIKE 'pg!_%' ESCAPE '!'
+                       AND n.nspname <> 'information_schema'
+                       AND c.relowner = r.oid
+                 )
+                 OR EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_proc p
+                     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+                     WHERE n.nspname NOT LIKE 'pg!_%' ESCAPE '!'
+                       AND n.nspname <> 'information_schema'
+                       AND p.proowner = r.oid
+                 )
+                 OR EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_type t
+                     JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+                     WHERE n.nspname NOT LIKE 'pg!_%' ESCAPE '!'
+                       AND n.nspname <> 'information_schema'
+                       AND t.typowner = r.oid
+                 )
+                 OR has_table_privilege(r.oid, 'hms_migration.release_target', 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                 OR has_table_privilege(r.oid, 'hms_migration.migration_ledger', 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                 OR EXISTS (
+                     SELECT 1
+                     FROM pg_catalog.pg_attribute a
+                     WHERE a.attrelid IN ('hms_migration.release_target'::regclass, 'hms_migration.migration_ledger'::regclass)
+                       AND a.attnum > 0
+                       AND NOT a.attisdropped
+                       AND (has_column_privilege(r.oid, a.attrelid, a.attnum, 'INSERT')
+                            OR has_column_privilege(r.oid, a.attrelid, a.attnum, 'UPDATE')
+                            OR has_column_privilege(r.oid, a.attrelid, a.attnum, 'REFERENCES'))
+                 )
+             )
+       ) THEN
+        RAISE EXCEPTION 'Application runtime role "{0}" fails least-privilege attestation requirements';
+    END IF;
+    FOR tbl IN
+        SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS fqname
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+    LOOP
+        IF NOT has_table_privilege('{0}', tbl.fqname, 'SELECT')
+           OR NOT has_table_privilege('{0}', tbl.fqname, 'INSERT')
+           OR NOT has_table_privilege('{0}', tbl.fqname, 'UPDATE')
+           OR NOT has_table_privilege('{0}', tbl.fqname, 'DELETE') THEN
+            RAISE EXCEPTION 'Application runtime role "{0}" lacks DML privileges on %', tbl.fqname;
+        END IF;
+    END LOOP;
+    FOR seq IN
+        SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS fqname
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind = 'S'
+    LOOP
+        IF NOT has_sequence_privilege('{0}', seq.fqname, 'USAGE')
+           OR NOT has_sequence_privilege('{0}', seq.fqname, 'SELECT')
+           OR NOT has_sequence_privilege('{0}', seq.fqname, 'UPDATE') THEN
+            RAISE EXCEPTION 'Application runtime role "{0}" lacks sequence privileges on %', seq.fqname;
+        END IF;
+    END LOOP;
+END;
+$runtime_role_verify$;
+'@ -f $ApplicationUser
+
 $payload = [Text.StringBuilder]::new()
 [void]$payload.AppendLine($targetPreflight)
 [void]$payload.AppendLine($digestSql)
@@ -349,18 +456,45 @@ foreach ($step in $steps) {
 }
 [void]$payload.AppendLine($preflight)
 if ($OnlyVersion) {
-    [void]$payload.AppendLine(@'
+    $singleMigrationPreflight = @'
 DO $single_migration$
+DECLARE
+    ledger_count integer;
+    expected_chain text[];
+    actual_chain text[];
 BEGIN
-    IF to_regclass('hms_migration.migration_ledger') IS NULL THEN
+    IF to_regclass('hms_migration.release_target') IS NULL
+       OR to_regclass('hms_migration.migration_ledger') IS NULL THEN
         RAISE EXCEPTION 'Single-migration execution requires an attested deployment database';
     END IF;
-    IF (SELECT count(*) FROM hms_migration.migration_ledger) NOT IN ({0} - 1, {0}) THEN
+    IF (SELECT count(*) FROM hms_migration.release_target) <> 1
+       OR NOT EXISTS (
+        SELECT 1 FROM hms_migration.release_target
+        WHERE database_name = current_database()
+          AND database_oid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+          AND purpose = 'DEPLOYMENT'
+    ) THEN
+        RAISE EXCEPTION 'Target release_target verification failed';
+    END IF;
+    SELECT count(*) INTO ledger_count FROM hms_migration.migration_ledger;
+    IF ledger_count NOT IN ({0} - 1, {0}) THEN
         RAISE EXCEPTION 'Single-migration execution requires exactly the preceding canonical versions';
+    END IF;
+    SELECT array_agg(version || ':' || migration_id || ':' || sha256 ORDER BY version)
+    INTO expected_chain
+    FROM pg_temp.hms_expected_migration
+    WHERE version <= ledger_count;
+    SELECT array_agg(version || ':' || migration_id || ':' || sha256 ORDER BY version)
+    INTO actual_chain
+    FROM hms_migration.migration_ledger;
+    IF actual_chain IS DISTINCT FROM expected_chain THEN
+        RAISE EXCEPTION 'Existing migration_ledger entries do not match canonical manifest versions 1..%', ledger_count;
     END IF;
 END;
 $single_migration$;
-'@ -f $OnlyVersion)
+'@ -f $OnlyVersion
+    [void]$payload.AppendLine($singleMigrationPreflight)
+    [void]$payload.AppendLine($runtimeRoleVerification)
     $applySteps = @($steps[-1])
 } else {
     [void]$payload.AppendLine('BEGIN;')
@@ -394,6 +528,7 @@ foreach ($step in $steps) { [void]$payload.AppendLine($step.Verify) }
 if (!$OnlyVersion) {
     [void]$payload.AppendLine('BEGIN;')
     [void]$payload.AppendLine($runtimeRoleGrants)
+    [void]$payload.AppendLine($runtimeRoleVerification)
     [void]$payload.AppendLine('COMMIT;')
 }
 
