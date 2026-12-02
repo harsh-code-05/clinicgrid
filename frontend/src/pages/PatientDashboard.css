@@ -1225,3 +1225,43 @@
     color: #f87171;
   }
 }
+
+.patient-dashboard .booking-doctor-summary,
+.patient-dashboard .booking-offer-summary {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  font-size: 13px;
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.patient-dashboard .booking-doctor-summary strong,
+.patient-dashboard .booking-offer-summary strong {
+  color: var(--text-h);
+}
+
+.patient-dashboard .offer-snapshot-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.patient-dashboard .offer-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--accent-bg);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}

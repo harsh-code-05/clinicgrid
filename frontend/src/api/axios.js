@@ -1,6 +1,7 @@
 
 import axios from 'axios';
 import { isValidPatientRedirect } from '../utils/patientRedirect.js';
+import { configureSchedulingZone } from '../utils/schedulingDate.js';
 
 export function resolveApiBaseUrl(rawUrl = (typeof import.meta !== 'undefined' ? import.meta.env?.VITE_API_BASE_URL : undefined)) {
   if (typeof rawUrl !== 'string') {
@@ -45,11 +46,23 @@ export function createApiClient(adapter, baseURL = resolveApiBaseUrl()) {
   });
 
   let tokenRequest;
+  let tokenRequestSession;
   let session;
+  let sessionAccountId;
   const expiryListeners = new Set();
 
-  client.startSession = () => { session = Symbol(); };
-  client.clearSession = () => { session = undefined; };
+  client.startSession = (accountId = undefined) => {
+    session = Symbol();
+    sessionAccountId = accountId != null ? accountId : undefined;
+    tokenRequest = undefined;
+    tokenRequestSession = undefined;
+  };
+  client.clearSession = () => {
+    session = undefined;
+    sessionAccountId = undefined;
+    tokenRequest = undefined;
+    tokenRequestSession = undefined;
+  };
   client.onSessionExpired = (listener) => {
     expiryListeners.add(listener);
     return () => { expiryListeners.delete(listener); };
@@ -61,19 +74,49 @@ export function createApiClient(adapter, baseURL = resolveApiBaseUrl()) {
       return config;
     }
 
-    // Share concurrent bootstraps, but fetch again after session changes.
-    tokenRequest ??= client.get('/auth/csrf').finally(() => {
-      tokenRequest = undefined;
-    });
+    // Share concurrent bootstraps within the same session, and never reuse across session changes.
+    if (!tokenRequest || tokenRequestSession !== config.appSession) {
+      const pendingToken = client.get('/auth/csrf').finally(() => {
+        if (tokenRequest === pendingToken) {
+          tokenRequest = undefined;
+          tokenRequestSession = undefined;
+        }
+      });
+      tokenRequest = pendingToken;
+      tokenRequestSession = config.appSession;
+    }
     const { data } = await tokenRequest;
-    if (config.appSession && config.appSession !== session) {
+    if (data?.schedulingZoneId) {
+      configureSchedulingZone(data.schedulingZoneId);
+    }
+    if (config.appSession !== session) {
       throw new Error('Your session changed. Please sign in and try again.');
     }
     if (data?.headerName !== 'X-CSRF-TOKEN' || typeof data.token !== 'string' || !data.token) {
       throw new Error('Unable to obtain a CSRF token.');
     }
+    if (sessionAccountId != null && data?.accountId != null
+        && Number(data.accountId) !== Number(sessionAccountId)) {
+      if (session && config.appSession === session) {
+        client.clearSession();
+        expiryListeners.forEach((listener) => listener());
+      }
+      throw new Error('Your signed-in account changed. Please sign in and try again.');
+    }
     config.headers.set(data.headerName, data.token);
     return config;
+  });
+
+  client.interceptors.response.use((response) => {
+    const headerZone = response?.headers?.get?.('x-hms-scheduling-zone')
+      ?? response?.headers?.['x-hms-scheduling-zone'];
+    const bodyZone = response?.data && typeof response.data === 'object' ? response.data.schedulingZoneId : undefined;
+    if (typeof headerZone === 'string' && headerZone.trim()) {
+      configureSchedulingZone(headerZone);
+    } else if (typeof bodyZone === 'string' && bodyZone.trim()) {
+      configureSchedulingZone(bodyZone);
+    }
+    return response;
   });
 
   client.interceptors.response.use(undefined, (error) => {

@@ -495,3 +495,109 @@
   color: var(--hms-muted);
   font-style: italic;
 }
+
+.filter-panel__group {
+  border-top: 1px solid var(--hms-border);
+  padding-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.filter-panel__group-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--hms-navy);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+.doctor-card__video-only {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: #9d174d;
+}
+
+.doctor-card__clinic-address {
+  display: block;
+  font-size: 12px;
+  color: var(--hms-muted);
+  margin-left: 2px;
+}
+
+.doctor-card__secondary-btn {
+  background: #fff;
+  color: var(--hms-navy);
+  border: 1px solid var(--hms-border);
+  white-space: nowrap;
+}
+
+.doctor-card__secondary-btn:hover {
+  border-color: var(--hms-teal);
+  color: var(--hms-action);
+}
+
+.doctor-card__details-drawer {
+  grid-column: 1 / -1;
+  margin-top: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--hms-border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.discovery-drawer__controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 768px) {
+  .discovery-drawer__controls {
+    grid-template-columns: 1fr;
+  }
+}
+
+.discovery-drawer__controls label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--hms-navy);
+}
+
+.discovery-drawer__controls select,
+.discovery-drawer__controls input {
+  height: 38px;
+  padding: 0 10px;
+  border: 1px solid var(--hms-border);
+  border-radius: 6px;
+  font-size: 13px;
+  background: #fff;
+  color: var(--hms-text);
+}
+
+.discovery-slots-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.discovery-slot-btn {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--hms-border);
+  background: #fff;
+  color: var(--hms-navy);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.discovery-slot-btn.is-selected {
+  background: var(--hms-teal);
+  border-color: var(--hms-teal);
+  color: #fff;
+}

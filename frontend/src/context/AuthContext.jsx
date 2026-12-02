@@ -51,7 +51,7 @@ export function AuthProvider({ children }) {
     }
     currentUserRef.current = nextUser;
     formDrafts.selectOwner(nextUser.id);
-    api.startSession();
+    api.startSession(nextUser.id);
     setAuthRedirectSuppressed(false);
     setUser(nextUser);
     setSessionExpired(false);
