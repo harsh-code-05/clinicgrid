@@ -57,35 +57,42 @@ public interface AppointmentSlotRepository
 
     String PUBLIC_DISCOVERY_TERMS = DISCOVERY_TERMS + " AND " + DoctorApplicationRepository.PUBLIC_DISCOVERY_APPROVAL;
 
-    @Query("SELECT s FROM AppointmentSlot s JOIN s.availability a WHERE s.doctor.id = :doctorId "
-            + "AND s.offerVersion IS NULL AND " + BOOKABLE + NO_CONFIRMED_OVERLAP)
+    String PUBLIC_BOOKABLE = BOOKABLE
+            + " AND u.role = com.harsh.hospitalmanagement.enums.Role.DOCTOR AND "
+            + DoctorApplicationRepository.PUBLIC_DISCOVERY_APPROVAL;
+
+    @Query("SELECT s FROM AppointmentSlot s JOIN s.availability a JOIN s.doctor d JOIN d.user u "
+            + "WHERE s.doctor.id = :doctorId AND s.offerVersion IS NULL AND "
+            + PUBLIC_BOOKABLE + NO_CONFIRMED_OVERLAP)
     List<AppointmentSlot> findBookableByDoctor(@Param("doctorId") Long doctorId);
 
-    @Query("SELECT s FROM AppointmentSlot s JOIN s.availability a WHERE s.doctor.id = :doctorId "
-            + "AND s.date = :date AND s.offerVersion IS NULL AND " + BOOKABLE + NO_CONFIRMED_OVERLAP)
+    @Query("SELECT s FROM AppointmentSlot s JOIN s.availability a JOIN s.doctor d JOIN d.user u "
+            + "WHERE s.doctor.id = :doctorId AND s.date = :date AND s.offerVersion IS NULL AND "
+            + PUBLIC_BOOKABLE + NO_CONFIRMED_OVERLAP)
     List<AppointmentSlot> findBookableByDoctorAndDate(@Param("doctorId") Long doctorId, @Param("date") LocalDate date);
 
     @Query("SELECT s" + DISCOVERY_JOINS + "s.doctor.id = :doctorId AND s.date = :date AND "
             + BOOKABLE + PUBLIC_DISCOVERY_TERMS + NO_CONFIRMED_OVERLAP + " ORDER BY s.startTime, s.id")
     List<AppointmentSlot> findDiscoverableOffers(@Param("doctorId") Long doctorId, @Param("date") LocalDate date);
 
-    @Query("SELECT COUNT(s) > 0" + DISCOVERY_JOINS + "s.id = :id AND " + BOOKABLE + DISCOVERY_TERMS)
+    @Query("SELECT COUNT(s) > 0" + DISCOVERY_JOINS + "s.id = :id AND " + BOOKABLE + PUBLIC_DISCOVERY_TERMS)
     boolean isDiscoverableOffer(@Param("id") Long id);
 
     @Query("SELECT COUNT(s) > 0" + DISCOVERY_JOINS + "s.id = :id AND s.retired = false "
             + "AND s.availabilityRevision = a.revision AND s.doctor.id = a.doctor.id AND s.date = a.date "
             + "AND s.startTime >= a.startTime AND s.endTime <= a.endTime AND s.startTime < s.endTime "
-            + DISCOVERY_TERMS)
+            + PUBLIC_DISCOVERY_TERMS)
     boolean hasValidActiveOfferProvenance(@Param("id") Long id);
 
-    @Query("SELECT COUNT(s) > 0 FROM AppointmentSlot s JOIN s.availability a WHERE s.id = :id AND " + BOOKABLE)
+    @Query("SELECT COUNT(s) > 0 FROM AppointmentSlot s JOIN s.availability a JOIN s.doctor d JOIN d.user u "
+            + "WHERE s.id = :id AND " + PUBLIC_BOOKABLE)
     boolean isBookable(@Param("id") Long id);
 
     @Query("""
-            SELECT COUNT(s) > 0 FROM AppointmentSlot s JOIN s.availability a
+            SELECT COUNT(s) > 0 FROM AppointmentSlot s JOIN s.availability a JOIN s.doctor d JOIN d.user u
             WHERE s.doctor.id = :doctorId AND s.date = :date
             AND s.startTime < :endTime AND s.endTime > :startTime AND
-            """ + BOOKABLE)
+            """ + PUBLIC_BOOKABLE)
     boolean existsOverlappingBookableSlot(
             @Param("doctorId") Long doctorId, @Param("date") LocalDate date,
             @Param("startTime") LocalTime startTime, @Param("endTime") LocalTime endTime);
@@ -119,6 +126,13 @@ public interface AppointmentSlotRepository
             """)
     void retireVersionedOffers(@Param("doctorId") Long doctorId);
 
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            UPDATE AppointmentSlot s SET s.retired = true
+            WHERE s.doctor.id = :doctorId AND s.retired = false
+            """)
+    void retireAllForDoctor(@Param("doctorId") Long doctorId);
+
     @Query("SELECT s.doctor.id FROM AppointmentSlot s WHERE s.id = :id")
     Optional<Long> findDoctorIdById(@Param("id") Long id);
 
@@ -129,4 +143,45 @@ public interface AppointmentSlotRepository
 
     Optional<AppointmentSlot> findByDoctor_IdAndDateAndStartTimeAndEndTime(
             Long doctorId, LocalDate date, LocalTime startTime, LocalTime endTime);
+
+    @Query("SELECT s.doctor.id, s.date, s.startTime, s.endTime FROM AppointmentSlot s "
+            + "JOIN s.availability a JOIN s.doctor d JOIN d.user u "
+            + "WHERE s.doctor.id IN :doctorIds AND s.date IN :dates AND " + PUBLIC_BOOKABLE)
+    List<Object[]> findBookableIntervalsByDoctorIdsAndDates(
+            @Param("doctorIds") java.util.Collection<Long> doctorIds,
+            @Param("dates") java.util.Collection<LocalDate> dates);
+
+    List<AppointmentSlot> findByDoctor_IdInAndDateIn(
+            java.util.Collection<Long> doctorIds,
+            java.util.Collection<LocalDate> dates);
+
+    @Query("""
+            SELECT DISTINCT a.id FROM AppointmentSlot s
+            JOIN s.availability a
+            JOIN a.doctor d
+            LEFT JOIN a.location loc
+            WHERE a.id IN :availabilityIds
+            AND s.retired = true
+            AND s.status = com.harsh.hospitalmanagement.enums.SlotStatus.AVAILABLE
+            AND a.startTime < a.endTime
+            AND (a.date > :today OR (a.date = :today AND a.endTime > :currentTime))
+            AND (
+                (a.consultationMode = com.harsh.hospitalmanagement.enums.ConsultationMode.VIDEO
+                    AND loc IS NULL
+                    AND d.videoConsultationFee IS NOT NULL)
+                OR
+                (a.consultationMode = com.harsh.hospitalmanagement.enums.ConsultationMode.IN_CLINIC
+                    AND loc IS NOT NULL
+                    AND loc.doctor.id = d.id
+                    AND loc.active = true
+                    AND loc.archived = false
+                    AND loc.inClinicFee IS NOT NULL)
+                OR
+                (a.consultationMode IS NULL AND loc IS NULL)
+            )
+            """)
+    List<Long> findAvailabilityIdsWithRetiredAvailableSlots(
+            @Param("availabilityIds") List<Long> availabilityIds,
+            @Param("today") LocalDate today,
+            @Param("currentTime") LocalTime currentTime);
 }

@@ -17,6 +17,7 @@ import com.harsh.hospitalmanagement.exception.BadRequestException;
 import com.harsh.hospitalmanagement.exception.ConflictException;
 import com.harsh.hospitalmanagement.repository.AppointmentRepository;
 import com.harsh.hospitalmanagement.repository.AppointmentSlotRepository;
+import com.harsh.hospitalmanagement.repository.UserRepository;
 import com.harsh.hospitalmanagement.security.LocalAccount;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.Test;
@@ -48,8 +49,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class AppointmentCancellationReconciliationTest {
 
-    private static final LocalAccount ADMIN = new LocalAccount(0, "admin@test.invalid");
-
     @Autowired
     private DoctorAvailabilityService availabilityService;
 
@@ -66,6 +65,9 @@ class AppointmentCancellationReconciliationTest {
     private AppointmentSlotRepository slotRepository;
 
     @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
     private EntityManager entityManager;
 
     @Autowired
@@ -76,15 +78,22 @@ class AppointmentCancellationReconciliationTest {
 
     private final LocalDate day = LocalDate.now().plusDays(3);
 
+    private LocalAccount adminAccount() {
+        return transaction(() -> userRepository.findByEmail("admin@test.invalid")
+                .map(user -> new LocalAccount(user.getId(), user.getEmail()))
+                .orElseGet(() -> account(createUser("admin@test.invalid", Role.ADMIN))));
+    }
+
     @Test
     void cancellingOverlappingAppointmentBlocksSlotAndAdminUnblockPermitsExplicitRepublication() {
+        LocalAccount admin = adminAccount();
         Doctor doctor = createDoctor();
         Patient firstPatient = createPatient();
         Patient secondPatient = createPatient();
 
         DoctorAvailability window = availabilityService.createAvailability(
                 request(doctor, day, "09:00", "10:00"), account(doctor.getUser()), false);
-        AppointmentSlot primarySlot = slotService.generateSlots(window.getId(), ADMIN, true).getFirst();
+        AppointmentSlot primarySlot = slotService.generateSlots(window.getId(), admin, true).getFirst();
 
         // Overlapping active slot representing a legacy overlapping pair before cancellation.
         AppointmentSlot overlappingSlot = transaction(() -> {
@@ -124,7 +133,7 @@ class AppointmentCancellationReconciliationTest {
                 .doesNotContain(overlappingSlot.getId());
 
         // Cannot unblock while primaryBooking still occupies 09:00-09:30.
-        assertThatThrownBy(() -> slotService.unblockSlot(overlappingSlot.getId(), ADMIN))
+        assertThatThrownBy(() -> slotService.unblockSlot(overlappingSlot.getId(), admin))
                 .isInstanceOf(ConflictException.class)
                 .satisfies(ex -> assertThat(((ConflictException) ex).getCode()).isEqualTo("SLOT_CONFLICTING_BOOKING"));
 
@@ -135,7 +144,7 @@ class AppointmentCancellationReconciliationTest {
         assertThat(slotService.getSlotById(overlappingSlot.getId()).getStatus()).isEqualTo(SlotStatus.BLOCKED);
 
         // Unblocking moves BLOCKED -> (AVAILABLE, retired=true), preventing direct un-republished booking.
-        AppointmentSlot unblocked = slotService.unblockSlot(overlappingSlot.getId(), ADMIN);
+        AppointmentSlot unblocked = slotService.unblockSlot(overlappingSlot.getId(), admin);
         assertThat(unblocked.getStatus()).isEqualTo(SlotStatus.AVAILABLE);
         assertThat(unblocked.isRetired()).isTrue();
         assertThatThrownBy(() -> appointmentService.bookAppointment(
@@ -149,7 +158,7 @@ class AppointmentCancellationReconciliationTest {
         Patient patient = createPatient();
         DoctorAvailability window = availabilityService.createAvailability(
                 request(doctor, day, "11:00", "12:00"), account(doctor.getUser()), false);
-        List<AppointmentSlot> generated = slotService.generateSlots(window.getId(), ADMIN, true);
+        List<AppointmentSlot> generated = slotService.generateSlots(window.getId(), adminAccount(), true);
         AppointmentSlot target = generated.getFirst();
 
         Appointment booked = appointmentService.bookAppointment(
@@ -206,8 +215,12 @@ class AppointmentCancellationReconciliationTest {
     }
 
     private User createUser(Role role) {
+        return createUser(UUID.randomUUID() + "@test.invalid", role);
+    }
+
+    private User createUser(String email, Role role) {
         User user = new User();
-        user.setEmail(UUID.randomUUID() + "@test.invalid");
+        user.setEmail(email);
         user.setRole(role);
         entityManager.persist(user);
         return user;

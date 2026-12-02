@@ -11,6 +11,7 @@ import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.VerificationStatus;
 import com.harsh.hospitalmanagement.exception.BadRequestException;
 import com.harsh.hospitalmanagement.exception.ResourceNotFoundException;
+import com.harsh.hospitalmanagement.repository.AppointmentSlotRepository;
 import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
 import com.harsh.hospitalmanagement.repository.SpecializationRepository;
@@ -50,6 +51,9 @@ class DoctorApplicationServiceTest {
     @Mock
     private SpecializationRepository specializationRepository;
 
+    @Mock
+    private AppointmentSlotRepository appointmentSlotRepository;
+
     private PasswordEncoder passwordEncoder;
     private DoctorApplicationService service;
 
@@ -62,7 +66,8 @@ class DoctorApplicationServiceTest {
                 doctorRepository,
                 specializationRepository,
                 passwordEncoder,
-                new LgdDistrictDirectory()
+                new LgdDistrictDirectory(),
+                appointmentSlotRepository
         );
     }
 
@@ -268,6 +273,8 @@ class DoctorApplicationServiceTest {
 
         when(doctorApplicationRepository.findByIdForUpdate(10L)).thenReturn(Optional.of(application));
         when(userRepository.findById(account("admin@example.com").id())).thenReturn(Optional.of(admin));
+        when(userRepository.findRoleById(account("admin@example.com").id())).thenReturn(Optional.of(Role.ADMIN));
+        when(userRepository.findByIdForUpdate(5L)).thenReturn(Optional.of(applicant));
         when(userRepository.save(any(User.class))).thenAnswer(inv -> inv.getArgument(0));
         when(doctorRepository.save(any(Doctor.class))).thenAnswer(inv -> inv.getArgument(0));
         when(doctorApplicationRepository.save(any(DoctorApplication.class))).thenAnswer(inv -> inv.getArgument(0));
@@ -328,13 +335,18 @@ class DoctorApplicationServiceTest {
 
         when(doctorApplicationRepository.findByIdForUpdate(10L)).thenReturn(Optional.of(application));
         when(userRepository.findById(account("admin@example.com").id())).thenReturn(Optional.of(admin));
-        when(doctorRepository.findByUser_Id(5L)).thenReturn(Optional.of(existingDoctor));
+        when(userRepository.findRoleById(account("admin@example.com").id())).thenReturn(Optional.of(Role.ADMIN));
+        when(doctorRepository.findIdByUserId(5L)).thenReturn(Optional.of(50L));
+        when(doctorRepository.findByIdForUpdate(50L)).thenReturn(Optional.of(existingDoctor));
+        when(userRepository.findByIdForUpdate(5L)).thenReturn(Optional.of(applicant));
         when(userRepository.save(any(User.class))).thenAnswer(inv -> inv.getArgument(0));
         when(doctorRepository.save(any(Doctor.class))).thenAnswer(inv -> inv.getArgument(0));
         when(doctorApplicationRepository.save(any(DoctorApplication.class))).thenAnswer(inv -> inv.getArgument(0));
 
         DoctorApplication result = service.approveApplication(10L, account("admin@example.com").id());
 
+        verify(doctorRepository).findIdByUserId(5L);
+        verify(doctorRepository).findByIdForUpdate(50L);
         ArgumentCaptor<Doctor> doctorCaptor = ArgumentCaptor.forClass(Doctor.class);
         verify(doctorRepository).save(doctorCaptor.capture());
         Doctor savedDoctor = doctorCaptor.getValue();
@@ -383,6 +395,8 @@ class DoctorApplicationServiceTest {
 
         when(doctorApplicationRepository.findByIdForUpdate(20L)).thenReturn(Optional.of(application));
         when(userRepository.findById(account("admin@example.com").id())).thenReturn(Optional.of(admin));
+        when(userRepository.findRoleById(account("admin@example.com").id())).thenReturn(Optional.of(Role.ADMIN));
+        when(userRepository.findByIdForUpdate(6L)).thenReturn(Optional.of(applicant));
         when(doctorApplicationRepository.save(any(DoctorApplication.class))).thenAnswer(inv -> inv.getArgument(0));
 
         DoctorApplication result = service.rejectApplication(20L, "Insufficient credentials", account("admin@example.com").id());
@@ -398,6 +412,51 @@ class DoctorApplicationServiceTest {
         assertThat(result.getReviewedBy()).isEqualTo(admin);
         // Applicant role unchanged
         assertThat(applicant.getRole()).isEqualTo(Role.PATIENT);
+    }
+
+    @Test
+    void rejectApplication_shouldDemoteDoctorRoleRejectProfileAndRetireSlots_whenDoctorServiceRegisteredApplicant() {
+        User applicant = new User();
+        applicant.setId(60L);
+        applicant.setEmail("self.registered.doc@example.com");
+        applicant.setRole(Role.DOCTOR);
+
+        User admin = new User();
+        admin.setId(1L);
+        admin.setEmail("admin@example.com");
+        admin.setRole(Role.ADMIN);
+
+        Doctor existingDoctor = new Doctor();
+        existingDoctor.setId(90L);
+        existingDoctor.setUser(applicant);
+        existingDoctor.setVerificationStatus(VerificationStatus.VERIFIED);
+
+        DoctorApplication application = new DoctorApplication();
+        application.setId(25L);
+        application.setUser(applicant);
+        application.setStatus(ApplicationStatus.PENDING);
+
+        when(doctorApplicationRepository.findByIdForUpdate(25L)).thenReturn(Optional.of(application));
+        when(userRepository.findById(account("admin@example.com").id())).thenReturn(Optional.of(admin));
+        when(userRepository.findRoleById(account("admin@example.com").id())).thenReturn(Optional.of(Role.ADMIN));
+        when(doctorRepository.findIdByUserId(60L)).thenReturn(Optional.of(90L));
+        when(doctorRepository.findByIdForUpdate(90L)).thenReturn(Optional.of(existingDoctor));
+        when(userRepository.findByIdForUpdate(60L)).thenReturn(Optional.of(applicant));
+        when(userRepository.save(any(User.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(doctorRepository.save(any(Doctor.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(doctorApplicationRepository.save(any(DoctorApplication.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        DoctorApplication result = service.rejectApplication(25L, "Incomplete credentials", account("admin@example.com").id());
+
+        assertThat(applicant.getRole()).isEqualTo(Role.PATIENT);
+        verify(userRepository).save(applicant);
+        verify(doctorRepository).findIdByUserId(60L);
+        verify(doctorRepository).findByIdForUpdate(90L);
+        assertThat(existingDoctor.getVerificationStatus()).isEqualTo(VerificationStatus.REJECTED);
+        verify(doctorRepository).save(existingDoctor);
+        verify(appointmentSlotRepository).retireAllForDoctor(90L);
+        assertThat(result.getStatus()).isEqualTo(ApplicationStatus.REJECTED);
+        assertThat(result.getRejectionReason()).isEqualTo("Incomplete credentials");
     }
 
     @Test
@@ -482,5 +541,14 @@ class DoctorApplicationServiceTest {
         assertThatThrownBy(() -> service.getMyApplication(account("noapp@example.com").id()))
                 .isInstanceOf(ResourceNotFoundException.class)
                 .hasMessage("No doctor application found for this user");
+    }
+
+    @Test
+    void constructorRejectsNullAppointmentSlotRepository() {
+        assertThatThrownBy(() -> new DoctorApplicationService(
+                doctorApplicationRepository, userRepository, doctorRepository,
+                specializationRepository, passwordEncoder, new LgdDistrictDirectory(), null))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessage("AppointmentSlotRepository is required");
     }
 }

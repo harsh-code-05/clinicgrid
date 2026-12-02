@@ -16,6 +16,7 @@ import com.harsh.hospitalmanagement.exception.DocumentIntegrityException;
 import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.exception.ResourceNotFoundException;
 import com.harsh.hospitalmanagement.repository.AppointmentSlotRepository;
+import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
 import com.harsh.hospitalmanagement.repository.DoctorVerificationDocumentRepository;
 import com.harsh.hospitalmanagement.repository.DoctorVerificationHistoryRepository;
@@ -62,37 +63,23 @@ public class DoctorVerificationService {
     private final DoctorVerificationHistoryRepository history;
     private final AppointmentSlotRepository slots;
     private final DoctorRepository doctors;
+    private final DoctorApplicationRepository applications;
     private final DoctorVerificationDocumentRepository documents;
     private final DocumentStorage documentStorage;
     private final VerificationImageValidator imageValidator;
 
-    DoctorVerificationService(DoctorManagementAccess access, DoctorVerificationHistoryRepository history,
-                              AppointmentSlotRepository slots) {
-        this(access, history, slots, null, null, null, null);
-    }
-
-    DoctorVerificationService(DoctorManagementAccess access, DoctorVerificationHistoryRepository history,
-                              AppointmentSlotRepository slots, DoctorRepository doctors) {
-        this(access, history, slots, doctors, null, null, null);
-    }
-
-    public DoctorVerificationService(DoctorManagementAccess access, DoctorVerificationHistoryRepository history,
-                                     AppointmentSlotRepository slots, DoctorRepository doctors,
-                                     DoctorVerificationDocumentRepository documents,
-                                     @Autowired(required = false) DocumentStorage documentStorage) {
-        this(access, history, slots, doctors, documents, documentStorage, null);
-    }
-
     @Autowired
     public DoctorVerificationService(DoctorManagementAccess access, DoctorVerificationHistoryRepository history,
                                      AppointmentSlotRepository slots, DoctorRepository doctors,
+                                     DoctorApplicationRepository applications,
                                      DoctorVerificationDocumentRepository documents,
                                      @Autowired(required = false) DocumentStorage documentStorage,
                                      @Autowired(required = false) VerificationImageValidator imageValidator) {
-        this.access = access;
-        this.history = history;
-        this.slots = slots;
-        this.doctors = doctors;
+        this.access = Objects.requireNonNull(access, "DoctorManagementAccess is required");
+        this.history = Objects.requireNonNull(history, "DoctorVerificationHistoryRepository is required");
+        this.slots = Objects.requireNonNull(slots, "AppointmentSlotRepository is required");
+        this.doctors = Objects.requireNonNull(doctors, "DoctorRepository is required");
+        this.applications = Objects.requireNonNull(applications, "DoctorApplicationRepository is required");
         this.documents = documents;
         this.documentStorage = documentStorage;
         this.imageValidator = imageValidator != null ? imageValidator : new VerificationImageValidator();
@@ -306,6 +293,25 @@ public class DoctorVerificationService {
                 || doctor.getRegistrationYear() == null || !isOwnedKey(doctorId, DocumentKind.ID_PROOF, idProof)
                 || !isOwnedKey(doctorId, DocumentKind.QUALIFICATION, qualification)) {
             throw new BadRequestException("Registration details and both verification documents are required");
+        }
+
+        if (next == VerificationStatus.SUBMITTED
+                || next == VerificationStatus.UNDER_REVIEW
+                || next == VerificationStatus.VERIFIED) {
+            if (doctor.getUser() == null || doctor.getUser().getId() == null) {
+                throw new ConflictException("Doctor user account is required for verification");
+            }
+            if (!applications.isNotRejectedApplication(doctor.getUser().getId())) {
+                throw new ConflictException("Rejected doctor application cannot undergo verification");
+            }
+            if (next == VerificationStatus.VERIFIED) {
+                if (doctor.getUser().getRole() != Role.DOCTOR) {
+                    throw new ForbiddenException("Doctor role is required before verification approval");
+                }
+                if (!applications.isEligibleForDoctorOperations(doctor.getUser().getId())) {
+                    throw new ConflictException("Doctor application must be approved before verification approval");
+                }
+            }
         }
 
         if (next == VerificationStatus.SUBMITTED || next == VerificationStatus.VERIFIED) {

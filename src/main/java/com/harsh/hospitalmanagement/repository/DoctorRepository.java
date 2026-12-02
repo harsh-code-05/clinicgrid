@@ -18,6 +18,12 @@ public interface DoctorRepository extends JpaRepository<Doctor, Long> {
     @Query("SELECT d FROM Doctor d WHERE d.id = :id")
     Optional<Doctor> findByIdForUpdate(@Param("id") Long id);
 
+    @Query("SELECT d.id FROM Doctor d WHERE d.user.id = :userId")
+    Optional<Long> findIdByUserId(@Param("userId") Long userId);
+
+    @Query("SELECT d.user.id FROM Doctor d WHERE d.id = :id")
+    Optional<Long> findUserIdById(@Param("id") Long id);
+
     @Query(
             value = """
                     SELECT d FROM Doctor d

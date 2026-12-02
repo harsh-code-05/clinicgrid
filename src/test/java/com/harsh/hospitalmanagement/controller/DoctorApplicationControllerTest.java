@@ -423,4 +423,53 @@ class DoctorApplicationControllerTest {
         mockMvc.perform(get("/api/doctor-applications/me"))
                 .andExpect(status().isUnauthorized());
     }
+
+    @Test
+    @WithLocalUser(username = "patient@example.com", roles = "PATIENT")
+    void headRequestsFollowAdminAuthorizationRules() throws Exception {
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head("/api/doctor-applications/pending"))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head("/api/doctor-applications/1"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void registerDoctorRejectsFractionalDistrictCodeAndOversizedBcryptPassword() throws Exception {
+        mockMvc.perform(post("/api/doctor-applications/register").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                    "email": "registrant@example.invalid",
+                                    "password": "Fixture-Password-123",
+                                    "firstName": "Alice",
+                                    "lastName": "Smith",
+                                    "specializationId": 1,
+                                    "qualification": "MBBS",
+                                    "experience": 5,
+                                    "practiceStateCode": 9,
+                                    "practiceDistrictCode": 157.5
+                                }
+                                """))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(post("/api/doctor-applications/register").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                    "email": "registrant@example.invalid",
+                                    "password": "%s",
+                                    "firstName": "Alice",
+                                    "lastName": "Smith",
+                                    "specializationId": 1,
+                                    "qualification": "MBBS",
+                                    "experience": 5,
+                                    "practiceStateCode": 9,
+                                    "practiceDistrictCode": 157
+                                }
+                                """.formatted("€".repeat(25))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.password").exists());
+
+        verifyNoInteractions(doctorApplicationService);
+    }
 }

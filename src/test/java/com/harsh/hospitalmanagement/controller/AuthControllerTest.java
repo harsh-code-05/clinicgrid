@@ -253,6 +253,21 @@ class AuthControllerTest {
         return JsonPath.read(response, "$.token");
     }
 
+    @Test
+    void csrfIncludesAuthenticatedAccountIdForCrossTabSwitchDetection() throws Exception {
+        var principal = new LocalAccount.PasswordPrincipal(new LocalAccount(77L, "patient77@test.invalid"),
+                "unused", Role.PATIENT);
+        var session = new MockHttpSession();
+        session.setAttribute(CONTEXT_KEY, new SecurityContextImpl(
+                UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.getAuthorities())));
+
+        mockMvc.perform(get("/api/auth/csrf").session(session))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-HMS-Scheduling-Zone", "Asia/Kolkata"))
+                .andExpect(jsonPath("$.accountId").value(77))
+                .andExpect(jsonPath("$.schedulingZoneId").value("Asia/Kolkata"));
+    }
+
     private void stubValidCredentials() {
         var principal = new LocalAccount.PasswordPrincipal(new LocalAccount(42L, "user@test.invalid"),
                 "unused", Role.PATIENT);

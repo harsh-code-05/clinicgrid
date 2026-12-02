@@ -21,16 +21,20 @@ public class PatientRegisterRequest {
 
     @NotBlank(message = "Email is required")
     @Email(message = "Invalid email format")
+    @Size(max = 255, message = "Email must be at most 255 characters")
     private String email;
 
     @NotBlank(message = "Password is required")
     @Size(min = 8, message = "Password must be at least 8 characters")
+    @ValidBcryptPassword
     private String password;
 
     @NotBlank(message = "First name is required")
+    @Size(max = 255, message = "First name must be at most 255 characters")
     private String firstName;
 
     @NotBlank(message = "Last name is required")
+    @Size(max = 255, message = "Last name must be at most 255 characters")
     private String lastName;
 
     @NotNull(message = "Date of birth is required")
@@ -38,6 +42,7 @@ public class PatientRegisterRequest {
     private LocalDate dateOfBirth;
 
     @NotBlank(message = "Gender is required")
+    @Size(max = 255, message = "Gender must be at most 255 characters")
     private String gender;
 
     @NotBlank(message = "Phone number is required")

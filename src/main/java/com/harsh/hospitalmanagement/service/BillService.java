@@ -7,6 +7,7 @@ import com.harsh.hospitalmanagement.entity.*;
 import com.harsh.hospitalmanagement.enums.AppointmentStatus;
 import com.harsh.hospitalmanagement.enums.AuditEventType;
 import com.harsh.hospitalmanagement.enums.BillStatus;
+import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.exception.BadRequestException;
 import com.harsh.hospitalmanagement.exception.ConflictException;
 import com.harsh.hospitalmanagement.exception.ForbiddenException;
@@ -77,7 +78,9 @@ public class BillService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public BillResponse generateBillForAppointment(Long appointmentId, LocalAccount actor, String role) {
-        if (!"ROLE_ADMIN".equals(role)) {
+        Role actorRole = ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "Only administrators can generate bills");
+        if (actorRole != Role.ADMIN) {
             throw new ForbiddenException("Only administrators can generate bills");
         }
 
@@ -175,7 +178,9 @@ public class BillService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public BillResponse markBillAsPaid(Long billId, RecordPaymentRequest request, LocalAccount actor, String role) {
-        if (!"ROLE_ADMIN".equals(role)) {
+        Role actorRole = ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "Only administrators can record payments");
+        if (actorRole != Role.ADMIN) {
             throw new ForbiddenException("Only administrators can record payments");
         }
 
@@ -241,7 +246,9 @@ public class BillService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public BillResponse voidBill(Long billId, VoidBillRequest request, LocalAccount actor, String role) {
-        if (!"ROLE_ADMIN".equals(role)) {
+        Role actorRole = ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "Only administrators can void bills");
+        if (actorRole != Role.ADMIN) {
             throw new ForbiddenException("Only administrators can void bills");
         }
 
@@ -289,14 +296,16 @@ public class BillService {
 
     @Transactional(readOnly = true)
     public BillResponse getBillById(Long billId, LocalAccount actor, String role) {
+        Role actorRole = ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "Unauthorized to access billing records");
         Bill bill = billRepository.findById(billId)
                 .orElseThrow(() -> new ResourceNotFoundException("Bill not found"));
 
-        if ("ROLE_ADMIN".equals(role)) {
+        if (actorRole == Role.ADMIN) {
             return toBillResponse(bill);
         }
 
-        if ("ROLE_PATIENT".equals(role)) {
+        if (actorRole == Role.PATIENT) {
             Long patientUserId = bill.getPatient().getUser().getId();
             if (actor.id() != patientUserId) {
                 // Fail closed to prevent probing other patient bills
@@ -305,7 +314,7 @@ public class BillService {
             return toBillResponse(bill);
         }
 
-        if ("ROLE_DOCTOR".equals(role)) {
+        if (actorRole == Role.DOCTOR) {
             throw new ForbiddenException("Doctors are not permitted to access patient billing records");
         }
 
@@ -314,7 +323,9 @@ public class BillService {
 
     @Transactional(readOnly = true)
     public List<BillResponse> getPatientBills(LocalAccount actor, String role) {
-        if (!"ROLE_PATIENT".equals(role)) {
+        Role actorRole = ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "Only patients can access their billing history");
+        if (actorRole != Role.PATIENT) {
             throw new ForbiddenException("Only patients can access their billing history");
         }
 
@@ -329,7 +340,9 @@ public class BillService {
 
     @Transactional(readOnly = true)
     public List<BillResponse> getAllBills(BillStatus statusFilter, LocalAccount actor, String role) {
-        if (!"ROLE_ADMIN".equals(role)) {
+        Role actorRole = ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "Only administrators can view all bills");
+        if (actorRole != Role.ADMIN) {
             throw new ForbiddenException("Only administrators can view all bills");
         }
 
@@ -342,17 +355,19 @@ public class BillService {
 
     @Transactional(readOnly = true)
     public Optional<BillResponse> getBillForAppointment(Long appointmentId, LocalAccount actor, String role) {
+        Role actorRole = ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "Unauthorized to access billing records");
         Optional<Bill> optBill = billRepository.findByAppointment_Id(appointmentId);
         if (optBill.isEmpty()) {
             return Optional.empty();
         }
 
         Bill bill = optBill.get();
-        if ("ROLE_ADMIN".equals(role)) {
+        if (actorRole == Role.ADMIN) {
             return Optional.of(toBillResponse(bill));
         }
 
-        if ("ROLE_PATIENT".equals(role)) {
+        if (actorRole == Role.PATIENT) {
             Long patientUserId = bill.getPatient().getUser().getId();
             if (actor.id() == patientUserId) {
                 return Optional.of(toBillResponse(bill));

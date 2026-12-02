@@ -78,6 +78,7 @@ class WebSocketChannelInterceptorTest {
         User doctorUser = new User();
         doctorUser.setId(20L);
         doctorUser.setEmail("doctor@clinicgrid.tech");
+        doctorUser.setRole(Role.DOCTOR);
 
         Doctor doctor = new Doctor();
         doctor.setId(200L);
@@ -403,5 +404,60 @@ class WebSocketChannelInterceptorTest {
         assertThatThrownBy(() -> inboundChannel.send(largeSend))
                 .isInstanceOf(MessageDeliveryException.class)
                 .hasCauseInstanceOf(AccessDeniedException.class);
+    }
+
+    // P. Outbound signaling drops if subscribed participant loses room/role eligibility
+    @Test
+    @DisplayName("P. Outbound signaling drops broker MESSAGE frames once subscriber loses DB role or verification eligibility")
+    void outboundSignalingDrops_whenSubscriberLosesLiveEligibility() {
+        com.harsh.hospitalmanagement.repository.UserRepository mockUserRepo =
+                org.mockito.Mockito.mock(com.harsh.hospitalmanagement.repository.UserRepository.class);
+        when(mockUserRepo.findRoleById(10L)).thenReturn(Optional.of(Role.PATIENT));
+        when(mockUserRepo.findRoleById(20L)).thenReturn(Optional.of(Role.DOCTOR));
+        when(appointmentRepository.findById(101L)).thenReturn(Optional.of(confirmedAppointment));
+
+        VideoConsultationService liveService = new VideoConsultationService(appointmentRepository, mockUserRepo);
+        liveService.setWebrtcEnabled(true);
+        WebSocketConfig liveConfig = new WebSocketConfig(
+                liveService,
+                clientOutboundChannel,
+                "https://clinicgrid.tech",
+                "https://clinicgrid.tech",
+                false
+        );
+        ChannelInterceptor inbound = liveConfig.createInboundChannelInterceptor();
+        ChannelInterceptor outbound = liveConfig.createOutboundChannelInterceptor();
+
+        StompHeaderAccessor subAccessor = StompHeaderAccessor.create(StompCommand.SUBSCRIBE);
+        subAccessor.setSessionId("ws-sub-patient");
+        subAccessor.setDestination("/topic/video/room/101");
+        subAccessor.setUser(patientAuth);
+        subAccessor.setLeaveMutable(true);
+        assertThat(inbound.preSend(
+                MessageBuilder.createMessage(new byte[0], subAccessor.getMessageHeaders()),
+                org.mockito.Mockito.mock(org.springframework.messaging.MessageChannel.class)))
+                .isNotNull();
+
+        org.springframework.messaging.simp.SimpMessageHeaderAccessor eligibleBrokerFrame =
+                org.springframework.messaging.simp.SimpMessageHeaderAccessor.create(
+                        org.springframework.messaging.simp.SimpMessageType.MESSAGE);
+        eligibleBrokerFrame.setSessionId("ws-sub-patient");
+        eligibleBrokerFrame.setDestination("/topic/video/room/101");
+        assertThat(outbound.preSend(
+                MessageBuilder.createMessage(new byte[0], eligibleBrokerFrame.getMessageHeaders()),
+                org.mockito.Mockito.mock(org.springframework.messaging.MessageChannel.class)))
+                .isNotNull();
+
+        // Patient's DB role changes while WebSocket remains connected and HTTP session is active -> outbound frame drops
+        when(mockUserRepo.findRoleById(10L)).thenReturn(Optional.of(Role.ADMIN));
+        org.springframework.messaging.simp.SimpMessageHeaderAccessor demotedBrokerFrame =
+                org.springframework.messaging.simp.SimpMessageHeaderAccessor.create(
+                        org.springframework.messaging.simp.SimpMessageType.MESSAGE);
+        demotedBrokerFrame.setSessionId("ws-sub-patient");
+        demotedBrokerFrame.setDestination("/topic/video/room/101");
+        assertThat(outbound.preSend(
+                MessageBuilder.createMessage(new byte[0], demotedBrokerFrame.getMessageHeaders()),
+                org.mockito.Mockito.mock(org.springframework.messaging.MessageChannel.class)))
+                .isNull();
     }
 }

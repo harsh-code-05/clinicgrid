@@ -1,12 +1,18 @@
 package com.harsh.hospitalmanagement.service;
 
+import com.harsh.hospitalmanagement.entity.AppointmentSlot;
 import com.harsh.hospitalmanagement.entity.Doctor;
 import com.harsh.hospitalmanagement.entity.DoctorApplication;
+import com.harsh.hospitalmanagement.entity.DoctorAvailability;
 import com.harsh.hospitalmanagement.entity.Specialization;
 import com.harsh.hospitalmanagement.entity.User;
 import com.harsh.hospitalmanagement.enums.ApplicationStatus;
+import com.harsh.hospitalmanagement.enums.ConsultationMode;
 import com.harsh.hospitalmanagement.enums.Role;
+import com.harsh.hospitalmanagement.enums.SlotStatus;
+import com.harsh.hospitalmanagement.enums.VerificationStatus;
 import com.harsh.hospitalmanagement.exception.BadRequestException;
+import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
 import jakarta.persistence.EntityManager;
@@ -29,7 +35,9 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -43,7 +51,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.verify;
 
 @DataJpaTest(properties = "spring.jpa.hibernate.ddl-auto=create-drop", showSql = false)
 @AutoConfigureTestDatabase(connection = EmbeddedDatabaseConnection.H2,
@@ -157,6 +167,109 @@ class DoctorApplicationConcurrencyTest {
             assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
         }
     }
+
+    @Test
+    void approveApplicationLocksExistingDoctorProfileAndRejectsNonAdmin() {
+        TransactionTemplate transactions = new TransactionTemplate(transactionManager);
+        ExistingDoctorFixture fixture = transactions.execute(ignored -> createPendingApplicationWithDoctor(false));
+
+        assertThatThrownBy(() -> service.approveApplication(fixture.applicationId(), fixture.applicantUserId()))
+                .isInstanceOf(ForbiddenException.class);
+        assertThat(transactions.execute(ignored -> readReviewState(fixture.applicationId())).status())
+                .isEqualTo(ApplicationStatus.PENDING);
+
+        DoctorApplication approved = service.approveApplication(fixture.applicationId(), fixture.adminId());
+        assertThat(approved.getStatus()).isEqualTo(ApplicationStatus.APPROVED);
+
+        verify(doctorRepository, atLeastOnce()).findIdByUserId(fixture.applicantUserId());
+        verify(doctorRepository, atLeastOnce()).findByIdForUpdate(fixture.doctorId());
+
+        ReviewState state = transactions.execute(ignored -> readReviewState(fixture.applicationId()));
+        assertThat(state.status()).isEqualTo(ApplicationStatus.APPROVED);
+        assertThat(state.applicantRole()).isEqualTo(Role.DOCTOR);
+        assertThat(state.doctorProfiles()).isEqualTo(1L);
+    }
+
+    @Test
+    void rejectApplicationClearsPersistenceContextSoRetiredSlotsAreImmediatelyVisible() {
+        TransactionTemplate transactions = new TransactionTemplate(transactionManager);
+        ExistingDoctorFixture fixture = transactions.execute(ignored -> createPendingApplicationWithDoctor(true));
+
+        Boolean retiredInSameTransaction = transactions.execute(ignored -> {
+            // Load the slot into the current EntityManager first so L1 cache would be stale without clearAutomatically.
+            AppointmentSlot cached = entityManager.find(AppointmentSlot.class, fixture.slotId());
+            assertThat(cached.isRetired()).isFalse();
+
+            service.rejectApplication(fixture.applicationId(), WINNING_REASON, fixture.adminId());
+
+            AppointmentSlot reloaded = entityManager.find(AppointmentSlot.class, fixture.slotId());
+            return reloaded.isRetired();
+        });
+
+        assertThat(retiredInSameTransaction).isTrue();
+        ReviewState state = transactions.execute(ignored -> readReviewState(fixture.applicationId()));
+        assertThat(state.status()).isEqualTo(ApplicationStatus.REJECTED);
+        assertThat(state.applicantRole()).isEqualTo(Role.PATIENT);
+    }
+
+    private ExistingDoctorFixture createPendingApplicationWithDoctor(boolean withSlot) {
+        String suffix = UUID.randomUUID().toString();
+        User applicant = createUser("existing-doc-" + suffix, Role.DOCTOR);
+        User admin = createUser("existing-admin-" + suffix, Role.ADMIN);
+        Specialization specialization = new Specialization();
+        specialization.setName("Existing specialty " + suffix);
+        entityManager.persist(specialization);
+
+        Doctor doctor = new Doctor();
+        doctor.setUser(applicant);
+        doctor.setSpecialization(specialization);
+        doctor.setFirstName("Existing");
+        doctor.setLastName("Doctor");
+        doctor.setQualification("MBBS");
+        doctor.setExperience(4);
+        doctor.setVerificationStatus(VerificationStatus.UNVERIFIED);
+        entityManager.persist(doctor);
+
+        DoctorApplication application = new DoctorApplication();
+        application.setUser(applicant);
+        application.setSpecialization(specialization);
+        application.setFirstName("Existing");
+        application.setLastName("Doctor");
+        application.setQualification("MBBS");
+        application.setExperience(4);
+        application.setStatus(ApplicationStatus.PENDING);
+        application.setCreatedAt(LocalDateTime.now());
+        entityManager.persist(application);
+
+        Long slotId = null;
+        if (withSlot) {
+            DoctorAvailability availability = new DoctorAvailability();
+            availability.setDoctor(doctor);
+            availability.setDate(LocalDate.now().plusDays(5));
+            availability.setStartTime(LocalTime.of(9, 0));
+            availability.setEndTime(LocalTime.of(10, 0));
+            availability.setRevision(1L);
+            availability.setConsultationMode(ConsultationMode.VIDEO);
+            entityManager.persist(availability);
+
+            AppointmentSlot slot = new AppointmentSlot();
+            slot.setDoctor(doctor);
+            slot.setAvailability(availability);
+            slot.setAvailabilityRevision(1L);
+            slot.setDate(availability.getDate());
+            slot.setStartTime(LocalTime.of(9, 0));
+            slot.setEndTime(LocalTime.of(9, 30));
+            slot.setStatus(SlotStatus.AVAILABLE);
+            slot.setRetired(false);
+            slot.setConsultationMode(ConsultationMode.VIDEO);
+            slot.setOfferVersion(UUID.randomUUID());
+            entityManager.persist(slot);
+            slotId = slot.getId();
+        }
+        return new ExistingDoctorFixture(application.getId(), admin.getId(), applicant.getId(), doctor.getId(), slotId);
+    }
+
+    private record ExistingDoctorFixture(Long applicationId, Long adminId, Long applicantUserId, Long doctorId, Long slotId) {}
 
     private DoctorApplication decide(Decision decision, Long applicationId, Long adminId, String reason) {
         return decision == Decision.APPROVE

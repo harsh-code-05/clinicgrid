@@ -35,6 +35,7 @@ import java.time.LocalDate;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "server.address=127.0.0.1",
@@ -352,7 +353,17 @@ public class AuthenticationAndRegistrationIntegrationTest {
                 .build(), HttpResponse.BodyHandlers.ofString());
         assertThat(verifyResp.statusCode()).isIn(404, 405);
 
-        // Transition doctor to VERIFIED for testing verified doctor availability and booking flows
+        // Approve the DoctorApplication first (H-3), then transition doctor to VERIFIED for availability/booking tests
+        var docApplication = doctorApplications.findByUser_Id(docUser.getId()).orElseThrow();
+        String adminApproveCsrf = getCsrfToken(adminClient);
+        HttpResponse<String> approveAppResp = adminClient.send(HttpRequest.newBuilder()
+                .uri(URI.create(url("/api/doctor-applications/" + docApplication.getId() + "/approve")))
+                .header("X-CSRF-TOKEN", adminApproveCsrf)
+                .method("PATCH", HttpRequest.BodyPublishers.noBody())
+                .build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(approveAppResp.statusCode()).isEqualTo(200);
+
+        doc = doctorRepository.findById(doc.getId()).orElseThrow();
         doc.setVerificationStatus(VerificationStatus.VERIFIED);
         doctorRepository.save(doc);
         Doctor refreshedDoc = doctorRepository.findById(doc.getId()).orElseThrow();
@@ -424,22 +435,51 @@ public class AuthenticationAndRegistrationIntegrationTest {
     }
 
     @Test
-    @DisplayName("Account linking: verified Google identity links to existing user without creating duplicate")
-    void testGoogleAccountLinking() {
+    @DisplayName("Account linking: unattended Google sign-in refuses unlinked password account; verified linking requires password session and allows revoking password")
+    void testGoogleAccountLinking() throws Exception {
         String email = "existing.user@hms-test.org";
+        String password = "ExistingPass123";
         User existing = new User();
         existing.setEmail(email);
-        existing.setPassword(passwordEncoder.encode("ExistingPass123"));
+        existing.setPassword(passwordEncoder.encode(password));
         existing.setRole(Role.PATIENT);
-        userRepository.save(existing);
+        existing = userRepository.save(existing);
 
         String googleSubject = "google-sub-123456789";
-        User linkedUser = userService.findOrCreateGoogleUser(email.toUpperCase(), googleSubject);
+        assertThatThrownBy(() -> userService.findOrCreateGoogleUser(email.toUpperCase(), googleSubject))
+                .hasMessage("An account with this email already exists. Sign in with your password to link Google access.");
+
+        // Sign in with password first, authorize Google link, and link verified Google identity.
+        CookieManager cookieManager = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
+        HttpClient client = HttpClient.newBuilder().cookieHandler(cookieManager).build();
+        String csrf = getCsrfToken(client);
+        HttpResponse<String> loginResp = client.send(HttpRequest.newBuilder()
+                .uri(URI.create(url("/api/auth/login")))
+                .header("Content-Type", "application/json")
+                .header("X-CSRF-TOKEN", csrf)
+                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(
+                        Map.of("email", email, "password", password))))
+                .build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(loginResp.statusCode()).isEqualTo(200);
+
+        String postLoginCsrf = getCsrfToken(client);
+        HttpResponse<String> authorizeLinkResp = client.send(HttpRequest.newBuilder()
+                .uri(URI.create(url("/api/auth/google-link/authorize")))
+                .header("Content-Type", "application/json")
+                .header("X-CSRF-TOKEN", postLoginCsrf)
+                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(
+                        Map.of("password", password))))
+                .build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(authorizeLinkResp.statusCode()).isEqualTo(204);
+
+        User linkedUser = userService.linkGoogleAccountAfterPasswordVerification(
+                existing.getId(), email.toUpperCase(), googleSubject);
 
         assertThat(linkedUser.getId()).isEqualTo(existing.getId());
         assertThat(linkedUser.getGoogleId()).isEqualTo(googleSubject);
-        assertThat(linkedUser.getPassword()).isNotNull(); // Password preserved!
-        long countMatchingEmail = userRepository.findAll().stream().filter(u -> u.getEmail().equalsIgnoreCase(email)).count();
+        assertThat(linkedUser.getPassword()).isNotNull(); // Password preserved until explicitly revoked
+        long countMatchingEmail = userRepository.findAll().stream()
+                .filter(u -> u.getEmail().equalsIgnoreCase(email)).count();
         assertThat(countMatchingEmail).isEqualTo(1L);
     }
 
