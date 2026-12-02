@@ -1,6 +1,21 @@
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react';
 import api from '../api/axios';
-import { mutationErrorMessage, requireAvailabilityResult, requireSlotGenerationResult } from '../api/responseValidation';
+import {
+  CONSULTATION_MODES,
+  isDate,
+  mutationErrorMessage,
+  requireAppointmentsList,
+  requireAvailabilityList,
+  requireAvailabilityResult,
+  requireAvailableSlots,
+  requireDoctorLocationsList,
+  requireDoctorsList,
+  requireSlotGenerationResult,
+  requireV2SlotOffers,
+} from '../api/responseValidation';
+import { formatFeeInr } from '../utils/doctorPractice';
+import { RequestSequencer, executeSequencedRequest } from '../utils/requestSequencer';
+import { addDaysIso, getSchedulingTodayIso } from '../utils/schedulingDate';
 import { useAuth } from '../context/useAuth';
 import './AvailabilityManager.css';
 
@@ -40,13 +55,7 @@ function formatTime(timeStr) {
 /**
  * Returns today's date formatted as YYYY-MM-DD
  */
-function getTodayIso() {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
+const getTodayIso = () => getSchedulingTodayIso();
 
 /**
  * Convert time string (HH:mm or HH:mm:ss) to total minutes
@@ -57,6 +66,11 @@ function parseTimeToMinutes(timeStr) {
   const h = parseInt(parts[0], 10) || 0;
   const m = parseInt(parts[1], 10) || 0;
   return h * 60 + m;
+}
+
+function toTimeInputValue(timeStr) {
+  if (!timeStr) return '09:00';
+  return String(timeStr).slice(0, 5);
 }
 
 /**
@@ -77,7 +91,6 @@ export default function AvailabilityManager({
 }) {
   const { user, formDrafts } = useAuth();
   const [formDraft] = useState(() => formDrafts.get(user.id, 'availability'));
-  // Mode detection
   const isDoctorMode = Boolean(doctorId) && !isAdmin;
 
   // Doctors list (for Admin mode)
@@ -87,18 +100,42 @@ export default function AvailabilityManager({
     formDraft?.doctorId ?? (doctorId ? String(doctorId) : ''),
   );
 
-  // Active doctor derived state
   const activeDoctorId = isDoctorMode ? String(doctorId) : selectedDoctorId;
+  const activeDoctorIdRef = useRef(activeDoctorId);
+  const doctorContextEpochRef = useRef(0);
+  useEffect(() => {
+    activeDoctorIdRef.current = activeDoctorId;
+    doctorContextEpochRef.current += 1;
+  }, [activeDoctorId]);
 
-  // Availability creation form state
+  // Active clinic locations owned by activeDoctorId (only active non-archived locations)
+  const [activeClinics, setActiveClinics] = useState([]);
+  const [clinicsLoading, setClinicsLoading] = useState(false);
+  const [clinicsError, setClinicsError] = useState('');
+  const [clinicsReloadTick, setClinicsReloadTick] = useState(0);
+
+  // Availability creation / edit form state
   const [formDate, setFormDate] = useState(formDraft?.date ?? getTodayIso());
   const [formStartTime, setFormStartTime] = useState(formDraft?.startTime ?? '09:00');
   const [formEndTime, setFormEndTime] = useState(formDraft?.endTime ?? '12:00');
+  const [consultationMode, setConsultationMode] = useState(
+    formDraft?.consultationMode && CONSULTATION_MODES.includes(formDraft.consultationMode)
+      ? formDraft.consultationMode
+      : 'IN_CLINIC',
+  );
+  const [selectedLocationId, setSelectedLocationId] = useState(
+    formDraft?.locationId ? String(formDraft.locationId) : '',
+  );
+  const [editingAvailabilityId, setEditingAvailabilityId] = useState(null);
+  const [editingAvailabilityOwnerId, setEditingAvailabilityOwnerId] = useState(null);
   const [formSubmitting, setFormSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
   const [formSuccess, setFormSuccess] = useState('');
+  const submitLockRef = useRef(false);
 
-  // Track availability records created in current session
+  // Track persisted and session availability records for the active doctor
+  const [persistedAvailabilities, setPersistedAvailabilities] = useState([]);
+  const [availabilityLoadError, setAvailabilityLoadError] = useState('');
   const [recentAvailabilities, setRecentAvailabilities] = useState([]);
 
   // Slot generation state & guards
@@ -110,14 +147,19 @@ export default function AvailabilityManager({
   );
   const generationLockRef = useRef(false);
 
-  // Schedule viewer state
+  // Schedule viewer state (supports both V2 offers and legacy V1 slots)
   const [availableSlots, setAvailableSlots] = useState([]);
+  const [v2Offers, setV2Offers] = useState([]);
   const [bookedAppointments, setBookedAppointments] = useState([]);
   const [appointmentsSupported, setAppointmentsSupported] = useState(false);
   const [scheduleLoading, setScheduleLoading] = useState(false);
   const [scheduleError, setScheduleError] = useState('');
   const [scheduleDateFilter, setScheduleDateFilter] = useState('');
   const [refreshIndex, setRefreshIndex] = useState(0);
+
+  const clinicsSequencerRef = useRef(null);
+  const availabilitiesSequencerRef = useRef(null);
+  const scheduleSequencerRef = useRef(null);
 
   // Load doctors list in Admin mode
   useEffect(() => {
@@ -127,9 +169,10 @@ export default function AvailabilityManager({
         setDoctorsLoading(true);
         try {
           const res = await api.get('/doctors');
-          if (!ignore && Array.isArray(res.data)) {
-            setDoctorsList(res.data);
-            setSelectedDoctorId((prev) => prev || (res.data.length > 0 ? String(res.data[0].id) : ''));
+          const list = requireDoctorsList(res);
+          if (!ignore) {
+            setDoctorsList(list);
+            setSelectedDoctorId((prev) => prev || (list.length > 0 ? String(list[0].id) : ''));
           }
         } catch (err) {
           if (!ignore) {
@@ -148,40 +191,206 @@ export default function AvailabilityManager({
     }
   }, [isDoctorMode]);
 
-  // Load schedule when activeDoctorId or refreshIndex changes
+  // Load persisted availabilities for the selected doctor so returning across tabs preserves windows
   useEffect(() => {
-    let ignore = false;
+    const seq = new RequestSequencer();
+    seq.mount();
+    availabilitiesSequencerRef.current = seq;
 
-    async function loadScheduleData() {
-      if (!activeDoctorId) {
-        if (!ignore) {
-          setAvailableSlots([]);
-          setBookedAppointments([]);
-          setAppointmentsSupported(false);
+    if (!activeDoctorId) {
+      return () => {
+        seq.dispose();
+      };
+    }
+
+    const targetDoctorId = activeDoctorId;
+    const todayIso = getTodayIso();
+    const horizonTo = addDaysIso(todayIso, 365);
+    const focusDate = isDate(scheduleDateFilter) ? scheduleDateFilter : null;
+    executeSequencedRequest(
+      seq,
+      async (signal) => {
+        const requests = [
+          api.get('/doctor-availability', {
+            params: { doctorId: targetDoctorId, fromDate: todayIso, toDate: horizonTo },
+            signal,
+          }).then((res) => requireAvailabilityList(res, targetDoctorId)),
+        ];
+        if (focusDate && (focusDate < todayIso || focusDate > horizonTo)) {
+          requests.push(
+            api.get('/doctor-availability', {
+              params: { doctorId: targetDoctorId, fromDate: focusDate, toDate: addDaysIso(focusDate, 90) },
+              signal,
+            }).then((res) => requireAvailabilityList(res, targetDoctorId)),
+          );
         }
-        return;
-      }
-
-      setScheduleLoading(true);
-      setScheduleError('');
-
-      try {
-        const slotsReq = api.get('/appointment-slots/available', {
-          params: { doctorId: activeDoctorId },
+        const lists = await Promise.all(requests);
+        const deduped = new Map();
+        lists.flat().forEach((item) => {
+          deduped.set(item.id, item);
         });
-        const apptsReq = api.get('/appointments').catch(() => null);
+        return Array.from(deduped.values());
+      },
+      {
+        onSuccess: (items) => {
+          setPersistedAvailabilities(items);
+          setAvailabilityLoadError('');
+        },
+        onError: (err) => {
+          if (err?.response?.status === 404) {
+            // Keep session records visible if an older endpoint mock returns 404
+            setPersistedAvailabilities([]);
+            setAvailabilityLoadError('');
+            return;
+          }
+          setAvailabilityLoadError(
+            mutationErrorMessage(err, 'Unable to refresh persisted availability windows right now.'),
+          );
+        },
+      },
+    );
 
-        const [slotsRes, apptsRes] = await Promise.all([slotsReq, apptsReq]);
+    return () => {
+      seq.dispose();
+    };
+  }, [activeDoctorId, refreshIndex, scheduleDateFilter]);
 
-        if (ignore) return;
+  // Load active non-archived clinics for the selected doctor
+  useEffect(() => {
+    const seq = new RequestSequencer();
+    seq.mount();
+    clinicsSequencerRef.current = seq;
 
-        const loadedSlots = Array.isArray(slotsRes?.data) ? slotsRes.data : [];
-        setAvailableSlots(loadedSlots);
+    if (!activeDoctorId) {
+      return () => {
+        seq.dispose();
+      };
+    }
 
-        if (apptsRes && Array.isArray(apptsRes.data)) {
-          const docAppts = apptsRes.data.filter(
+    const targetDoctorId = activeDoctorId;
+    executeSequencedRequest(
+      seq,
+      async (signal) => {
+        const res = await api.get(`/doctors/${targetDoctorId}/locations`, {
+          params: { includeInactive: false },
+          signal,
+        });
+        const items = requireDoctorLocationsList(res);
+        return items.filter((clinic) => clinic.active !== false);
+      },
+      {
+        onStart: () => {
+          setClinicsLoading(true);
+          setClinicsError('');
+        },
+        onSuccess: (loadedClinics) => {
+          setActiveClinics(loadedClinics);
+          setSelectedLocationId((prev) => {
+            if (prev && loadedClinics.some((c) => String(c.id) === String(prev))) {
+              return String(prev);
+            }
+            return loadedClinics.length > 0 ? String(loadedClinics[0].id) : '';
+          });
+          setClinicsLoading(false);
+        },
+        onError: (err) => {
+          setClinicsError(
+            mutationErrorMessage(err, 'Unable to load active clinics for this doctor.'),
+          );
+          setActiveClinics([]);
+          setSelectedLocationId('');
+          setClinicsLoading(false);
+        },
+      },
+    );
+
+    return () => {
+      seq.dispose();
+    };
+  }, [activeDoctorId, clinicsReloadTick]);
+
+  const displayedAvailabilities = useMemo(() => {
+    if (!activeDoctorId) {
+      return [];
+    }
+    const byId = new Map();
+    persistedAvailabilities.forEach((avail) => {
+      const ownerId = avail?.doctor?.id;
+      if (ownerId == null || String(ownerId) === String(activeDoctorId)) {
+        byId.set(avail.id, avail);
+      }
+    });
+    recentAvailabilities.forEach((avail) => {
+      const ownerId = avail?.doctor?.id;
+      if (ownerId == null || String(ownerId) === String(activeDoctorId)) {
+        const existing = byId.get(avail.id);
+        byId.set(avail.id, existing ? { ...avail, ...existing } : avail);
+      }
+    });
+    return Array.from(byId.values()).sort((a, b) =>
+      String(a.date || '').localeCompare(String(b.date || ''))
+      || String(a.startTime || '').localeCompare(String(b.startTime || '')),
+    );
+  }, [activeDoctorId, persistedAvailabilities, recentAvailabilities]);
+
+  // Candidate dates to query V2 offers when viewing schedule (bounded to valid ISO dates)
+  const v2QueryDates = useMemo(() => {
+    if (scheduleDateFilter) {
+      return isDate(scheduleDateFilter) ? [scheduleDateFilter] : [];
+    }
+    const set = new Set();
+    displayedAvailabilities.forEach((avail) => {
+      if (isDate(avail?.date)) {
+        set.add(avail.date);
+      }
+    });
+    return Array.from(set).sort();
+  }, [displayedAvailabilities, scheduleDateFilter]);
+
+  // Load schedule (booked appointments & legacy V1 slots first, then V2 discoverable offers)
+  useEffect(() => {
+    const seq = new RequestSequencer();
+    seq.mount();
+    scheduleSequencerRef.current = seq;
+
+    if (!activeDoctorId) {
+      return () => {
+        seq.dispose();
+      };
+    }
+
+    const targetDoctorId = activeDoctorId;
+    const targetDates = v2QueryDates;
+    let activeReqId = 0;
+
+    executeSequencedRequest(
+      seq,
+      async (signal) => {
+        const currentReqId = activeReqId;
+        const legacyReq = api.get('/appointment-slots/available', {
+          params: { doctorId: targetDoctorId },
+          signal,
+        }).then((res) => requireAvailableSlots(res, Number(targetDoctorId)));
+        const apptsReq = api.get('/appointments', { signal }).then(
+          (res) => requireAppointmentsList(res),
+          (err) => {
+            const status = err?.response?.status;
+            if (status === 403 || status === 404) {
+              return null;
+            }
+            throw err;
+          },
+        );
+
+        const [loadedLegacy, apptsList] = await Promise.all([legacyReq, apptsReq]);
+        if (!seq.isLatest(currentReqId) || signal?.aborted) {
+          return null;
+        }
+        setAvailableSlots(loadedLegacy);
+        if (Array.isArray(apptsList)) {
+          const docAppts = apptsList.filter(
             (a) =>
-              String(a.doctor?.id) === String(activeDoctorId) &&
+              String(a.doctor?.id) === String(targetDoctorId) &&
               ['CONFIRMED', 'COMPLETED'].includes(a.status),
           );
           setBookedAppointments(docAppts);
@@ -190,35 +399,131 @@ export default function AvailabilityManager({
           setBookedAppointments([]);
           setAppointmentsSupported(false);
         }
-      } catch (err) {
-        if (ignore) return;
-        setScheduleError(
-          err.response?.data?.message || 'Failed to load schedule for doctor.',
-        );
-        setAvailableSlots([]);
-        setBookedAppointments([]);
-        setAppointmentsSupported(false);
-      } finally {
-        if (!ignore) {
-          setScheduleLoading(false);
-        }
-      }
-    }
+        setScheduleLoading(false);
 
-    loadScheduleData();
+        if (targetDates.length === 0) {
+          return { loadedV2: [], partialWarning: '' };
+        }
+
+        const lists = [];
+        let failedCount = 0;
+        let firstFailure = null;
+        for (let i = 0; i < targetDates.length; i += 10) {
+          if (!seq.isLatest(currentReqId) || signal?.aborted) {
+            return null;
+          }
+          const batch = targetDates.slice(i, i + 10);
+          const batchResults = await Promise.allSettled(
+            batch.map((dateStr) =>
+              api.get(`/v2/discovery/doctors/${targetDoctorId}/slots`, {
+                params: { date: dateStr },
+                signal,
+              }).then((res) => requireV2SlotOffers(res, dateStr)),
+            ),
+          );
+          batchResults.forEach((outcome) => {
+            if (outcome.status === 'fulfilled') {
+              lists.push(outcome.value);
+            } else if (
+              outcome.reason?.code === 'ERR_CANCELED'
+              || outcome.reason?.name === 'AbortError'
+              || outcome.reason?.name === 'CanceledError'
+            ) {
+              throw outcome.reason;
+            } else {
+              failedCount += 1;
+              if (!firstFailure) firstFailure = outcome.reason;
+            }
+          });
+        }
+        const partialWarning = failedCount > 0 && firstFailure
+          ? mutationErrorMessage(firstFailure, 'Some V2 slot offers could not be loaded; showing available schedule records.')
+          : '';
+        return { loadedV2: lists.flat(), partialWarning };
+      },
+      {
+        onStart: () => {
+          activeReqId = seq.currentId;
+          setScheduleLoading(true);
+          setScheduleError('');
+        },
+        onSuccess: (result) => {
+          if (!result) return;
+          setV2Offers(result.loadedV2);
+          setScheduleError(result.partialWarning || '');
+          setScheduleLoading(false);
+        },
+        onError: (err) => {
+          setScheduleError(mutationErrorMessage(err, 'Failed to load schedule for doctor.'));
+          setAvailableSlots([]);
+          setV2Offers([]);
+          setBookedAppointments([]);
+          setAppointmentsSupported(false);
+          setScheduleLoading(false);
+        },
+      },
+    );
 
     return () => {
-      ignore = true;
+      seq.dispose();
     };
-  }, [activeDoctorId, refreshIndex]);
+  }, [activeDoctorId, refreshIndex, v2QueryDates]);
 
-  // Form validation for availability creation
+  const selectedDoctorObj = useMemo(() => {
+    if (isDoctorMode) {
+      if (doctor && typeof doctor === 'object') {
+        return doctor;
+      }
+      return null;
+    }
+    return doctorsList.find((d) => String(d.id) === String(activeDoctorId)) || null;
+  }, [isDoctorMode, doctor, doctorsList, activeDoctorId]);
+
+  const isDoctorNotVerified =
+    isDoctorMode && selectedDoctorObj?.verificationStatus != null && selectedDoctorObj.verificationStatus !== 'VERIFIED';
+  const isDoctorRejected =
+    isDoctorMode && selectedDoctorObj?.applicationStatus === 'REJECTED';
+
+  // Form validation for availability creation or editing
   const validateForm = () => {
     if (isDoctorMode && doctor?.verificationStatus === 'UNVERIFIED') {
       return 'Your doctor account is currently pending verification. Availability cannot be scheduled until an administrator approves your account.';
     }
+    if (isDoctorNotVerified) {
+      return 'Your doctor account is pending verification. Availability cannot be scheduled until an administrator approves your account.';
+    }
+    if (isDoctorRejected) {
+      return 'Rejected doctor profiles cannot manage availability or consultation offerings.';
+    }
     if (!activeDoctorId) {
       return 'Please select a doctor.';
+    }
+    if (!CONSULTATION_MODES.includes(consultationMode)) {
+      return 'Please choose a valid consultation mode.';
+    }
+    if (consultationMode === 'IN_CLINIC') {
+      if (clinicsLoading) {
+        return 'Active clinics are still loading. Please wait.';
+      }
+      if (clinicsError) {
+        return 'Unable to verify active clinics for this doctor. Retry loading clinics first.';
+      }
+      if (activeClinics.length === 0) {
+        return 'No active clinic found. Add or activate a clinic in Practice & Clinics first, or switch to Video Consultation.';
+      }
+      const ownedActiveClinic = activeClinics.some(
+        (c) => String(c.id) === String(selectedLocationId),
+      );
+      if (!selectedLocationId || !ownedActiveClinic) {
+        return 'Please select an active clinic owned by this doctor.';
+      }
+    } else if (
+      consultationMode === 'VIDEO'
+      && selectedDoctorObj
+      && Object.prototype.hasOwnProperty.call(selectedDoctorObj, 'videoConsultationFee')
+      && selectedDoctorObj.videoConsultationFee == null
+    ) {
+      return 'Set your Video Consultation Fee under Practice & Clinics before creating video availability.';
     }
     if (!formDate) {
       return 'Please choose a date.';
@@ -245,9 +550,12 @@ export default function AvailabilityManager({
     return null;
   };
 
-  // Handle Availability Submission
+  // Handle Availability Creation or Revision Update
   const handleCreateAvailability = async (e) => {
     e.preventDefault();
+    if (submitLockRef.current) {
+      return;
+    }
     setFormError('');
     setFormSuccess('');
 
@@ -257,45 +565,92 @@ export default function AvailabilityManager({
       return;
     }
 
+    if (editingAvailabilityId != null && editingAvailabilityOwnerId != null
+        && String(editingAvailabilityOwnerId) !== String(activeDoctorId)) {
+      setFormError('Editing was cancelled because the selected doctor changed. Reselect the window for its doctor.');
+      setEditingAvailabilityId(null);
+      setEditingAvailabilityOwnerId(null);
+      return;
+    }
+
+    const boundDoctorId = editingAvailabilityId != null
+      ? Number(editingAvailabilityOwnerId ?? activeDoctorId)
+      : Number(activeDoctorId);
+
+    submitLockRef.current = true;
     setFormSubmitting(true);
-    const draft = { doctorId: activeDoctorId, date: formDate, startTime: formStartTime, endTime: formEndTime };
+    const resolvedLocationId = consultationMode === 'IN_CLINIC' ? Number(selectedLocationId) : null;
+    const draft = {
+      doctorId: String(boundDoctorId),
+      date: formDate,
+      startTime: formStartTime,
+      endTime: formEndTime,
+      consultationMode,
+      locationId: resolvedLocationId != null ? String(resolvedLocationId) : '',
+    };
     formDrafts.save(user.id, 'availability', draft);
     try {
       const payload = {
-        doctorId: Number(activeDoctorId),
+        doctorId: boundDoctorId,
         date: formDate,
-        startTime:
-          formStartTime.length === 5 ? `${formStartTime}:00` : formStartTime,
+        startTime: formStartTime.length === 5 ? `${formStartTime}:00` : formStartTime,
         endTime: formEndTime.length === 5 ? `${formEndTime}:00` : formEndTime,
+        consultationMode,
+        locationId: resolvedLocationId,
       };
 
-      const response = await api.post('/doctor-availability', payload);
-      const createdAvail = requireAvailabilityResult(response, payload);
-      formDrafts.discard(user.id, 'availability', draft);
+      if (editingAvailabilityId != null) {
+        const response = await api.put(`/doctor-availability/${editingAvailabilityId}`, payload);
+        const updatedAvail = requireAvailabilityResult(response, payload);
+        formDrafts.discard(user.id, 'availability', draft);
 
-      setFormSuccess(
-        `Availability created successfully for ${formatDate(
-          createdAvail.date,
-        )} (${formatTime(createdAvail.startTime)} - ${formatTime(
-          createdAvail.endTime,
-        )})! You can now generate appointment slots below.`,
-      );
+        setRecentAvailabilities((prev) =>
+          prev.map((item) => (item.id === updatedAvail.id ? updatedAvail : item)),
+        );
+        setPersistedAvailabilities((prev) =>
+          prev.map((item) => (item.id === updatedAvail.id ? updatedAvail : item)),
+        );
+        setGeneratedAvailabilityIds((prev) => {
+          const next = new Set(prev);
+          next.delete(updatedAvail.id);
+          return next;
+        });
+        setEditingAvailabilityId(null);
+        setEditingAvailabilityOwnerId(null);
+        setFormSuccess(
+          `Availability #${updatedAvail.id} updated for ${formatDate(
+            updatedAvail.date,
+          )} (${formatTime(updatedAvail.startTime)} - ${formatTime(
+            updatedAvail.endTime,
+          )}). Regenerate slots below if you changed the time, mode, or clinic.`,
+        );
+      } else {
+        const response = await api.post('/doctor-availability', payload);
+        const createdAvail = requireAvailabilityResult(response, payload);
+        formDrafts.discard(user.id, 'availability', draft);
 
-      // Prepend to recent session availabilities
-      setRecentAvailabilities((prev) => [createdAvail, ...prev]);
+        setFormSuccess(
+          `Availability created successfully for ${formatDate(
+            createdAvail.date,
+          )} (${formatTime(createdAvail.startTime)} - ${formatTime(
+            createdAvail.endTime,
+          )})! You can now generate appointment slots below.`,
+        );
+        setRecentAvailabilities((prev) => [createdAvail, ...prev.filter((item) => item.id !== createdAvail.id)]);
+      }
 
-      // Trigger schedule refresh
       setRefreshIndex((idx) => idx + 1);
     } catch (err) {
       setFormError(mutationErrorMessage(err,
         err.response?.data?.error || 'Failed to create availability. Please verify inputs and permissions.',
       ));
     } finally {
+      submitLockRef.current = false;
       setFormSubmitting(false);
     }
   };
 
-  // Handle Slot Generation
+  // Handle Slot Generation (signature & state hooks preserved for regression compatibility)
   const handleGenerateSlots = async (avail) => {
     if (!avail || !avail.id) return;
 
@@ -303,13 +658,17 @@ export default function AvailabilityManager({
     if (generationLockRef.current) {
       return;
     }
-    if (generatedAvailabilityIds.has(avail.id)) {
+    if (generatedAvailabilityIds.has(avail.id) && !avail.hasRetiredOffers) {
       setGenerationError(
         `Slots for availability #${avail.id} have already been generated in this session.`,
       );
       return;
     }
 
+    const requestDoctorId = String(
+      avail.doctor?.id ?? (typeof activeDoctorIdRef !== 'undefined' ? activeDoctorIdRef.current : '') ?? '',
+    );
+    const startEpoch = typeof doctorContextEpochRef !== 'undefined' ? doctorContextEpochRef.current : null;
     generationLockRef.current = true;
     setIsGeneratingId(avail.id);
     setGenerationError('');
@@ -318,9 +677,21 @@ export default function AvailabilityManager({
     try {
       const response = await api.post(`/appointment-slots/${avail.id}/generate`);
       const slots = requireSlotGenerationResult(response, avail);
+      if ((startEpoch != null && typeof doctorContextEpochRef !== 'undefined'
+          && doctorContextEpochRef.current !== startEpoch)
+          || (requestDoctorId && typeof activeDoctorIdRef !== 'undefined'
+            && String(activeDoctorIdRef.current ?? '') !== requestDoctorId)) {
+        return;
+      }
 
-      // Register availability ID as generated
+      // Register availability ID as generated and clear any retired flag locally
       setGeneratedAvailabilityIds((prev) => new Set([...prev, avail.id]));
+      setRecentAvailabilities((prev) =>
+        prev.map((item) => (item.id === avail.id ? { ...item, hasRetiredOffers: false } : item)),
+      );
+      setPersistedAvailabilities((prev) =>
+        prev.map((item) => (item.id === avail.id ? { ...item, hasRetiredOffers: false } : item)),
+      );
 
       setGenerationSuccess(
         `Successfully generated ${slots.length} appointment slots for ${formatDate(
@@ -336,12 +707,75 @@ export default function AvailabilityManager({
         onSlotsGenerated(slots);
       }
     } catch (err) {
+      if ((startEpoch != null && typeof doctorContextEpochRef !== 'undefined'
+          && doctorContextEpochRef.current !== startEpoch)
+          || (requestDoctorId && typeof activeDoctorIdRef !== 'undefined'
+            && String(activeDoctorIdRef.current ?? '') !== requestDoctorId)) {
+        return;
+      }
       setGenerationError(mutationErrorMessage(err, 'Failed to generate appointment slots. Please try again.'));
     } finally {
       generationLockRef.current = false;
       setIsGeneratingId(null);
     }
   };
+
+  const handleStartEditAvailability = (avail) => {
+    const ownerId = avail?.doctor?.id ?? activeDoctorId;
+    if (ownerId != null && String(ownerId) !== String(activeDoctorId)) {
+      return;
+    }
+    setEditingAvailabilityId(avail.id);
+    setEditingAvailabilityOwnerId(ownerId);
+    setFormDate(avail.date);
+    setFormStartTime(toTimeInputValue(avail.startTime));
+    setFormEndTime(toTimeInputValue(avail.endTime));
+    if (avail.consultationMode === 'VIDEO') {
+      setConsultationMode('VIDEO');
+      setFormError('');
+    } else {
+      setConsultationMode('IN_CLINIC');
+      if (avail.locationId != null) {
+        const isActiveClinic = activeClinics.some(
+          (clinic) => String(clinic.id) === String(avail.locationId),
+        );
+        if (isActiveClinic) {
+          setSelectedLocationId(String(avail.locationId));
+          setFormError('');
+        } else {
+          setSelectedLocationId('');
+          setFormError(
+            activeClinics.length > 0
+              ? 'The clinic originally linked to this schedule is inactive. Select an active clinic to update it.'
+              : 'The clinic originally linked to this schedule is inactive and no active clinics are available.',
+          );
+        }
+      } else {
+        setFormError('');
+      }
+    }
+    setFormSuccess('');
+  };
+
+  const handleCancelEditAvailability = () => {
+    setEditingAvailabilityId(null);
+    setEditingAvailabilityOwnerId(null);
+    setFormError('');
+  };
+
+  const handleModeChange = (nextMode) => {
+    setConsultationMode(nextMode);
+    setFormError('');
+    setFormSuccess('');
+  };
+
+  const clinicLookup = useMemo(() => {
+    const map = new Map();
+    activeClinics.forEach((clinic) => {
+      map.set(clinic.id, clinic);
+    });
+    return map;
+  }, [activeClinics]);
 
   // Active doctor display information
   const activeDoctorInfo = useMemo(() => {
@@ -360,26 +794,44 @@ export default function AvailabilityManager({
     return activeDoctorId ? `Doctor ID: ${activeDoctorId}` : 'None Selected';
   }, [isDoctorMode, doctor, doctorId, doctorsList, activeDoctorId]);
 
-  // Selected doctor object for displaying specialization & qualification
-  const selectedDoctorObj = useMemo(() => {
-    if (isDoctorMode) {
-      if (doctor && typeof doctor === 'object') {
-        return doctor;
-      }
-      return null;
-    }
-    return doctorsList.find((d) => String(d.id) === String(activeDoctorId)) || null;
-  }, [isDoctorMode, doctor, doctorsList, activeDoctorId]);
-
   const specializationName = selectedDoctorObj?.specialization?.name || '';
   const qualification = selectedDoctorObj?.qualification || '';
+
+  // Merge versioned V2 offers (with mode/clinic/fee) and legacy V1 slots uniquely by slot ID
+  const mergedAvailableSlots = useMemo(() => {
+    const byId = new Map();
+    availableSlots.forEach((slot) => {
+      byId.set(slot.id, {
+        id: slot.id,
+        date: slot.date,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+        consultationMode: null,
+        locationId: null,
+        fee: null,
+      });
+    });
+    v2Offers.forEach((offer) => {
+      byId.set(offer.slotId, {
+        id: offer.slotId,
+        date: offer.date,
+        startTime: offer.startTime,
+        endTime: offer.endTime,
+        consultationMode: offer.consultationMode,
+        locationId: offer.locationId,
+        fee: offer.fee,
+      });
+    });
+    return Array.from(byId.values()).sort((a, b) =>
+      a.date.localeCompare(b.date) || a.startTime.localeCompare(b.startTime),
+    );
+  }, [availableSlots, v2Offers]);
 
   // Aggregate slots by date for schedule display
   const scheduleByDate = useMemo(() => {
     const map = new Map();
 
-    // 1. Add available slots
-    availableSlots.forEach((slot) => {
+    mergedAvailableSlots.forEach((slot) => {
       const d = slot.date;
       if (!map.has(d)) {
         map.set(d, { date: d, available: [], booked: [] });
@@ -387,7 +839,6 @@ export default function AvailabilityManager({
       map.get(d).available.push(slot);
     });
 
-    // 2. Add booked appointment slots (if supported by backend data)
     bookedAppointments.forEach((appt) => {
       if (appt.slot) {
         const d = appt.slot.date;
@@ -398,21 +849,18 @@ export default function AvailabilityManager({
       }
     });
 
-    // Sort by date ascending
     const sorted = Array.from(map.values()).sort((a, b) =>
       a.date.localeCompare(b.date),
     );
 
-    // Apply optional date filter
     if (scheduleDateFilter) {
       return sorted.filter((group) => group.date === scheduleDateFilter);
     }
 
     return sorted;
-  }, [availableSlots, bookedAppointments, scheduleDateFilter]);
+  }, [mergedAvailableSlots, bookedAppointments, scheduleDateFilter]);
 
-  // Total summary counts
-  const totalAvailableCount = availableSlots.length;
+  const totalAvailableCount = mergedAvailableSlots.length;
   const totalConfirmedCount = appointmentsSupported
     ? bookedAppointments.filter((appt) => appt.status === 'CONFIRMED').length
     : 0;
@@ -421,8 +869,12 @@ export default function AvailabilityManager({
     : 0;
 
   const handleManualRefresh = useCallback(() => {
+    setClinicsReloadTick((t) => t + 1);
     setRefreshIndex((idx) => idx + 1);
   }, []);
+
+  const canSubmitInClinic = consultationMode !== 'IN_CLINIC'
+    || (!clinicsLoading && !clinicsError && activeClinics.length > 0 && Boolean(selectedLocationId));
 
   return (
     <div className="availability-manager">
@@ -430,9 +882,13 @@ export default function AvailabilityManager({
       <section className="am-card">
         <div className="am-card-header">
           <div>
-            <h2 className="am-card-title">Doctor Availability Management</h2>
+            <h2 className="am-card-title">
+              {editingAvailabilityId != null
+                ? `Edit Availability #${editingAvailabilityId}`
+                : 'Doctor Availability Management'}
+            </h2>
             <p className="am-card-subtitle">
-              Configure working hours and publish 30-minute bookable slots.
+              Configure working hours, consultation mode, and clinic association to publish 30-minute bookable slots.
             </p>
           </div>
           <div className="am-badge am-badge-success">
@@ -460,7 +916,36 @@ export default function AvailabilityManager({
               id="am-doctor-select"
               className="am-select am-doctor-select"
               value={selectedDoctorId}
-              onChange={(e) => setSelectedDoctorId(e.target.value)}
+              onChange={(e) => {
+                doctorContextEpochRef.current += 1;
+                activeDoctorIdRef.current = e.target.value;
+                setSelectedDoctorId(e.target.value);
+                setSelectedLocationId('');
+                setActiveClinics([]);
+                setClinicsError('');
+                setEditingAvailabilityId(null);
+                setEditingAvailabilityOwnerId(null);
+                setFormDate(getTodayIso());
+                setFormStartTime('09:00');
+                setFormEndTime('12:00');
+                setConsultationMode('IN_CLINIC');
+                setScheduleDateFilter('');
+                setPersistedAvailabilities([]);
+                setRecentAvailabilities([]);
+                setGeneratedAvailabilityIds(new Set());
+                setAvailableSlots([]);
+                setV2Offers([]);
+                setBookedAppointments([]);
+                setAppointmentsSupported(false);
+                setScheduleError('');
+                setFormError('');
+                setFormSuccess('');
+                setGenerationError('');
+                setGenerationSuccess('');
+                clinicsSequencerRef.current?.cancelActive();
+                availabilitiesSequencerRef.current?.cancelActive();
+                scheduleSequencerRef.current?.cancelActive();
+              }}
               disabled={doctorsLoading || formSubmitting}
               style={{ width: '100%', maxWidth: '100%', boxSizing: 'border-box' }}
             >
@@ -478,7 +963,6 @@ export default function AvailabilityManager({
             </select>
           )}
 
-          {/* Doctor Specialization & Qualification readable text */}
           {(specializationName || qualification) && (
             <div className="am-doctor-details">
               {specializationName && (
@@ -500,7 +984,7 @@ export default function AvailabilityManager({
           )}
         </div>
 
-        {isDoctorMode && doctor?.verificationStatus === 'UNVERIFIED' && (
+        {isDoctorNotVerified && (
           <div className="am-alert am-alert-error" role="alert" style={{ marginBottom: '16px' }}>
             <strong className="am-alert-label">Verification Required:</strong>{' '}
             <span className="am-alert-message">
@@ -512,6 +996,79 @@ export default function AvailabilityManager({
         {/* Availability Form */}
         <form onSubmit={handleCreateAvailability} className="am-form-layout" noValidate>
           <div className="am-form-grid">
+            <div className="am-form-field">
+              <label className="am-label" htmlFor="am-consultation-mode">
+                Consultation Mode *
+              </label>
+              <select
+                id="am-consultation-mode"
+                className="am-select"
+                value={consultationMode}
+                onChange={(e) => handleModeChange(e.target.value)}
+                disabled={formSubmitting || !activeDoctorId}
+              >
+                <option value="IN_CLINIC">In-Clinic Consultation</option>
+                <option value="VIDEO">Video Consultation</option>
+              </select>
+              <span className="am-field-hint">
+                {consultationMode === 'VIDEO'
+                  ? 'Remote video schedule (no physical clinic required)'
+                  : 'Tied to one active clinic location'}
+              </span>
+            </div>
+
+            {consultationMode === 'IN_CLINIC' ? (
+              <div className="am-form-field">
+                <label className="am-label" htmlFor="am-clinic-select">
+                  Active Clinic Location *
+                </label>
+                <select
+                  id="am-clinic-select"
+                  className="am-select"
+                  value={selectedLocationId}
+                  onChange={(e) => {
+                    setSelectedLocationId(e.target.value);
+                    setFormError('');
+                  }}
+                  disabled={formSubmitting || !activeDoctorId || clinicsLoading || activeClinics.length === 0}
+                >
+                  {clinicsLoading ? (
+                    <option value="">Loading active clinics...</option>
+                  ) : clinicsError ? (
+                    <option value="">Failed to load clinics</option>
+                  ) : activeClinics.length === 0 ? (
+                    <option value="">No active clinics available</option>
+                  ) : (
+                    <>
+                      {selectedLocationId === '' && (
+                        <option value="">-- Select an active clinic --</option>
+                      )}
+                      {activeClinics.map((clinic) => (
+                        <option key={clinic.id} value={String(clinic.id)}>
+                          {clinic.clinicName} — {clinic.city} ({formatFeeInr(clinic.inClinicFee)})
+                        </option>
+                      ))}
+                    </>
+                  )}
+                </select>
+                <span className="am-field-hint">
+                  Only active clinics belonging to the selected doctor can host slots
+                </span>
+              </div>
+            ) : (
+              <div className="am-form-field">
+                <span className="am-label">Video Consultation Terms</span>
+                <div className="am-inline-notice">
+                  <span>
+                    Video consultations use your registered video fee
+                    {selectedDoctorObj?.videoConsultationFee != null
+                      ? ` (${formatFeeInr(selectedDoctorObj.videoConsultationFee)})`
+                      : ''} without requiring a physical clinic.
+                  </span>
+                </div>
+              </div>
+            )}
+
             <div className="am-form-field">
               <label className="am-label" htmlFor="am-avail-date">
                 Date *
@@ -564,6 +1121,27 @@ export default function AvailabilityManager({
             </div>
           </div>
 
+          {consultationMode === 'IN_CLINIC' && clinicsError && (
+            <div className="am-inline-notice" role="alert">
+              <span>{clinicsError}</span>
+              <button
+                type="button"
+                className="am-btn am-btn-secondary"
+                onClick={() => setClinicsReloadTick((t) => t + 1)}
+              >
+                Retry Clinics
+              </button>
+            </div>
+          )}
+
+          {consultationMode === 'IN_CLINIC' && !clinicsLoading && !clinicsError && activeDoctorId && activeClinics.length === 0 && (
+            <div className="am-inline-notice" role="status">
+              <span>
+                No active clinics found for this doctor. Add or activate a clinic under Practice &amp; Clinics, or choose Video Consultation mode.
+              </span>
+            </div>
+          )}
+
           {/* Form Feedback */}
           {formError && (
             <div className="am-alert am-alert-error" role="alert">
@@ -579,29 +1157,59 @@ export default function AvailabilityManager({
             </div>
           )}
 
-          <div>
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
             <button
               type="submit"
               className="am-btn am-btn-primary"
-              disabled={formSubmitting || !activeDoctorId || (isDoctorMode && doctor?.verificationStatus === 'UNVERIFIED')}
+              disabled={
+                formSubmitting
+                || !activeDoctorId
+                || isDoctorNotVerified
+                || isDoctorRejected
+                || !canSubmitInClinic
+              }
             >
-              {formSubmitting ? 'Creating Availability...' : 'Create Availability Window'}
+              {formSubmitting
+                ? editingAvailabilityId != null
+                  ? 'Updating Availability...'
+                  : 'Creating Availability...'
+                : editingAvailabilityId != null
+                  ? 'Save Availability Changes'
+                  : 'Create Availability Window'}
             </button>
+
+            {editingAvailabilityId != null && (
+              <button
+                type="button"
+                className="am-btn am-btn-secondary"
+                disabled={formSubmitting}
+                onClick={handleCancelEditAvailability}
+              >
+                Cancel Edit
+              </button>
+            )}
           </div>
         </form>
       </section>
 
-      {/* SECTION 2: Slot Generation Actions */}
-      {recentAvailabilities.length > 0 && (
+      {/* SECTION 2: Slot Generation & Republishing Actions */}
+      {(displayedAvailabilities.length > 0 || availabilityLoadError || generationError || generationSuccess) && (
         <section className="am-card">
           <div className="am-card-header">
             <div>
               <h2 className="am-card-title">Generated / Pending Availabilities</h2>
               <p className="am-card-subtitle">
-                Generate 30-minute appointment slots for newly created availability records.
+                Generate 30-minute appointment slots, republish retired offers, or edit availability records.
               </p>
             </div>
           </div>
+
+          {availabilityLoadError && (
+            <div className="am-alert am-alert-error" role="alert">
+              <strong className="am-alert-label">Refresh Error:</strong>{' '}
+              <span className="am-alert-message">{availabilityLoadError}</span>
+            </div>
+          )}
 
           {generationError && (
             <div className="am-alert am-alert-error" role="alert">
@@ -618,9 +1226,18 @@ export default function AvailabilityManager({
           )}
 
           <div className="am-avail-list">
-            {recentAvailabilities.map((avail) => {
-              const isAlreadyGenerated = generatedAvailabilityIds.has(avail.id);
+            {displayedAvailabilities.map((avail) => {
+              const needsRepublish = Boolean(avail.hasRetiredOffers);
+              const isAlreadyGenerated = generatedAvailabilityIds.has(avail.id) && !needsRepublish;
               const isCurrentlyGenerating = isGeneratingId === avail.id;
+              const clinicObj = avail.locationId != null ? clinicLookup.get(avail.locationId) : null;
+              const modeLabel = avail.consultationMode === 'VIDEO'
+                ? 'Video Consultation'
+                : clinicObj
+                  ? `In-Clinic • ${clinicObj.clinicName}`
+                  : avail.locationId != null
+                    ? `In-Clinic • Clinic #${avail.locationId}`
+                    : 'In-Clinic';
 
               return (
                 <div key={avail.id} className="am-avail-item">
@@ -634,29 +1251,52 @@ export default function AvailabilityManager({
                       <span>
                         Doctor ID: {avail.doctor?.id || activeDoctorId}
                       </span>
+                      <span className="am-mode-pill">{modeLabel}</span>
                     </div>
                   </div>
 
-                  <div className="am-avail-actions">
+                  <div className="am-avail-actions" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="am-btn am-btn-secondary"
+                      disabled={isCurrentlyGenerating || formSubmitting || (avail.consultationMode !== 'VIDEO' && clinicsLoading)}
+                      onClick={() => handleStartEditAvailability(avail)}
+                    >
+                      Edit
+                    </button>
                     {isAlreadyGenerated ? (
                       <span className="am-badge am-badge-success">
                         Slots Generated
                       </span>
                     ) : (
-                      <button
-                        type="button"
-                        className="am-btn am-btn-primary"
-                        onClick={() => handleGenerateSlots(avail)}
-                        disabled={
-                          isCurrentlyGenerating ||
-                          Boolean(isGeneratingId) ||
-                          isAlreadyGenerated
-                        }
-                      >
-                        {isCurrentlyGenerating
-                          ? 'Generating Slots...'
-                          : 'Generate 30-min Slots'}
-                      </button>
+                      (() => {
+                        const inactiveClinic = avail.consultationMode !== 'VIDEO'
+                          && avail.locationId != null
+                          && !clinicsLoading
+                          && !clinicObj;
+                        return (
+                          <button
+                            type="button"
+                            className="am-btn am-btn-primary"
+                            onClick={() => handleGenerateSlots(avail)}
+                            title={inactiveClinic
+                              ? 'Activate the linked clinic in Practice & Clinics before generating or republishing slots.'
+                              : undefined}
+                            disabled={
+                              isCurrentlyGenerating ||
+                              Boolean(isGeneratingId) ||
+                              isAlreadyGenerated ||
+                              inactiveClinic
+                            }
+                          >
+                            {isCurrentlyGenerating
+                              ? 'Generating Slots...'
+                              : needsRepublish
+                                ? 'Republish Retired Slots'
+                                : 'Generate 30-min Slots'}
+                          </button>
+                        );
+                      })()
                     )}
                   </div>
                 </div>
@@ -672,7 +1312,7 @@ export default function AvailabilityManager({
           <div>
             <h2 className="am-card-title">Appointment Slot Schedule</h2>
             <p className="am-card-subtitle">
-              Overview of available, confirmed, and completed slots for {activeDoctorInfo}.
+              Overview of available V2/legacy slots and booked appointments for {activeDoctorInfo}.
             </p>
           </div>
           <button
@@ -751,18 +1391,23 @@ export default function AvailabilityManager({
         {/* Schedule Grid Content */}
         {scheduleLoading ? (
           <div className="am-empty">Loading appointment slots...</div>
-        ) : scheduleError ? (
-          <div className="am-alert am-alert-error" role="alert">
-            <strong className="am-alert-label">Error:</strong>{' '}
-            <span className="am-alert-message">{scheduleError}</span>
-          </div>
-        ) : scheduleByDate.length === 0 ? (
-          <div className="am-empty">
-            No appointment slots scheduled for this doctor
-            {scheduleDateFilter ? ` on ${formatDate(scheduleDateFilter)}` : ''}.
-            Create an availability window above to generate slots.
-          </div>
         ) : (
+          <>
+            {scheduleError && (
+              <div className="am-alert am-alert-error" role="alert">
+                <strong className="am-alert-label">Error:</strong>{' '}
+                <span className="am-alert-message">{scheduleError}</span>
+              </div>
+            )}
+            {scheduleByDate.length === 0 ? (
+              !scheduleError && (
+                <div className="am-empty">
+                  No appointment slots scheduled for this doctor
+                  {scheduleDateFilter ? ` on ${formatDate(scheduleDateFilter)}` : ''}.
+                  Create an availability window above to generate slots.
+                </div>
+              )
+            ) : (
           <div>
             {scheduleByDate.map((group) => (
               <div key={group.date} className="am-slots-date-group">
@@ -784,23 +1429,39 @@ export default function AvailabilityManager({
                 </div>
 
                 <div className="am-slots-grid">
-                  {/* Render Available Slots */}
-                  {group.available.map((slot) => (
-                    <div
-                      key={`avail-${slot.id}`}
-                      className="am-slot-pill am-slot-available"
-                      title={`Slot ID #${slot.id}`}
-                    >
-                      <span>
-                        {formatTime(slot.startTime)} – {formatTime(slot.endTime)}
-                      </span>
-                      <span className="am-pill-badge">Available</span>
-                    </div>
-                  ))}
+                  {group.available.map((slot) => {
+                    const clinicObj = slot.locationId != null ? clinicLookup.get(slot.locationId) : null;
+                    const modeTag = slot.consultationMode === 'VIDEO'
+                      ? `Video${slot.fee != null ? ` • ${formatFeeInr(slot.fee)}` : ''}`
+                      : slot.consultationMode === 'IN_CLINIC'
+                        ? `${clinicObj ? clinicObj.clinicName : `Clinic #${slot.locationId}`}${slot.fee != null ? ` • ${formatFeeInr(slot.fee)}` : ''}`
+                        : null;
 
-                  {/* Render occupied slots from confirmed or completed appointments */}
+                    return (
+                      <div
+                        key={`avail-${slot.id}`}
+                        className="am-slot-pill am-slot-available"
+                        title={`Slot ID #${slot.id}`}
+                      >
+                        <div className="am-slot-meta">
+                          <span>
+                            {formatTime(slot.startTime)} – {formatTime(slot.endTime)}
+                          </span>
+                          {modeTag && <span className="am-slot-sub">{modeTag}</span>}
+                        </div>
+                        <span className="am-pill-badge">Available</span>
+                      </div>
+                    );
+                  })}
+
                   {group.booked.map((appt) => {
                     const isCompleted = appt.status === 'COMPLETED';
+                    const snap = appt.offerSnapshot;
+                    const bookedModeTag = snap?.consultationMode === 'VIDEO'
+                      ? `Video${snap.consultationFee != null ? ` • ${formatFeeInr(snap.consultationFee)}` : ''}`
+                      : snap?.consultationMode === 'IN_CLINIC'
+                        ? `${snap.clinicName || 'In-Clinic'}${snap.consultationFee != null ? ` • ${formatFeeInr(snap.consultationFee)}` : ''}`
+                        : null;
 
                     return (
                       <div
@@ -813,13 +1474,16 @@ export default function AvailabilityManager({
                             ? `${appt.patient.firstName} ${appt.patient.lastName}`
                             : 'Patient'
                         } • Status: ${appt.status}${
-                          appt.reason ? ` • Reason: ${appt.reason}` : ''
-                        }`}
+                          bookedModeTag ? ` • ${bookedModeTag}` : ''
+                        }${appt.reason ? ` • Reason: ${appt.reason}` : ''}`}
                       >
-                        <span>
-                          {formatTime(appt.slot?.startTime)} –{' '}
-                          {formatTime(appt.slot?.endTime)}
-                        </span>
+                        <div className="am-slot-meta">
+                          <span>
+                            {formatTime(appt.slot?.startTime)} –{' '}
+                            {formatTime(appt.slot?.endTime)}
+                          </span>
+                          {bookedModeTag && <span className="am-slot-sub">{bookedModeTag}</span>}
+                        </div>
                         <span className="am-pill-badge">
                           {isCompleted ? 'Completed' : 'Confirmed'}
                         </span>
@@ -830,6 +1494,8 @@ export default function AvailabilityManager({
               </div>
             ))}
           </div>
+            )}
+          </>
         )}
       </section>
     </div>

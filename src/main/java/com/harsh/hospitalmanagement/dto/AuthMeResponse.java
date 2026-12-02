@@ -14,4 +14,9 @@ public class AuthMeResponse {
     private Long id;
     private String email;
     private String role;
+    private String schedulingZoneId;
+
+    public AuthMeResponse(Long id, String email, String role) {
+        this(id, email, role, "Asia/Kolkata");
+    }
 }

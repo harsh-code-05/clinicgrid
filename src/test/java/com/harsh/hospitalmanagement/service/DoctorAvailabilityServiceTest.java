@@ -7,20 +7,26 @@ import com.harsh.hospitalmanagement.entity.User;
 import com.harsh.hospitalmanagement.enums.AuditEventType;
 import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.exception.BadRequestException;
+import com.harsh.hospitalmanagement.exception.ConflictException;
 import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.repository.AppointmentRepository;
 import com.harsh.hospitalmanagement.repository.AppointmentSlotRepository;
+import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorLocationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorAvailabilityRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
+import com.harsh.hospitalmanagement.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.Optional;
 
 import static com.harsh.hospitalmanagement.security.WithLocalUser.Factory.account;
@@ -50,6 +56,12 @@ class DoctorAvailabilityServiceTest {
     @Mock
     private AuditLogService auditLogService;
 
+    @Mock
+    private UserRepository userRepository;
+
+    @Mock
+    private DoctorApplicationRepository doctorApplicationRepository;
+
     private DoctorAvailabilityService service;
 
     @BeforeEach
@@ -60,7 +72,9 @@ class DoctorAvailabilityServiceTest {
                 appointmentSlotRepository,
                 appointmentRepository,
                 doctorLocationRepository,
-                auditLogService
+                auditLogService,
+                userRepository,
+                doctorApplicationRepository
         );
     }
 
@@ -74,12 +88,18 @@ class DoctorAvailabilityServiceTest {
         doctor.setId(id);
         doctor.setUser(user);
         doctor.setVerificationStatus(com.harsh.hospitalmanagement.enums.VerificationStatus.VERIFIED);
+        lenient().when(userRepository.findRoleById(user.getId())).thenReturn(Optional.of(Role.DOCTOR));
         return doctor;
+    }
+
+    private void stubApproved(Doctor doctor) {
+        when(doctorApplicationRepository.isEligibleForDoctorOperations(doctor.getUser().getId())).thenReturn(true);
     }
 
     @Test
     void createAvailability_shouldSaveAndLogAuditEvent_whenValid() {
         Doctor doctor = createDoctor(1L, "doc@test.com");
+        stubApproved(doctor);
         when(doctorRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(doctor));
         when(doctorAvailabilityRepository.existsOverlappingAvailability(anyLong(), any(), any(), any()))
                 .thenReturn(false);
@@ -113,6 +133,7 @@ class DoctorAvailabilityServiceTest {
     @Test
     void createAvailability_shouldNotLogAuditEvent_whenTimeInvalid() {
         Doctor doctor = createDoctor(1L, "doc@test.com");
+        stubApproved(doctor);
         when(doctorRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(doctor));
 
         DoctorAvailabilityRequest req = new DoctorAvailabilityRequest();
@@ -132,6 +153,7 @@ class DoctorAvailabilityServiceTest {
     @Test
     void updateAvailability_shouldSaveAndLogAuditEvent_whenValid() {
         Doctor doctor = createDoctor(1L, "doc@test.com");
+        stubApproved(doctor);
         DoctorAvailability existing = new DoctorAvailability();
         existing.setId(5L);
         existing.setDoctor(doctor);
@@ -176,6 +198,8 @@ class DoctorAvailabilityServiceTest {
     void adminReassignmentLocksBothDoctorsInAscendingOrderBeforeRetiringTheOldRevision() {
         Doctor original = createDoctor(2L, "original@test.invalid");
         Doctor target = createDoctor(1L, "target@test.invalid");
+        stubApproved(target);
+        when(userRepository.findRoleById(account("admin@test.invalid").id())).thenReturn(Optional.of(Role.ADMIN));
         DoctorAvailability availability = new DoctorAvailability();
         availability.setId(5L);
         availability.setDoctor(original);
@@ -214,6 +238,8 @@ class DoctorAvailabilityServiceTest {
         when(doctorAvailabilityRepository.findDoctorIdById(5L)).thenReturn(Optional.of(1L));
         when(doctorRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(doctor));
         when(doctorAvailabilityRepository.findById(5L)).thenReturn(Optional.of(existing));
+        when(userRepository.findRoleById(account("other@test.com").id())).thenReturn(Optional.of(Role.DOCTOR));
+        when(doctorApplicationRepository.isEligibleForDoctorOperations(doctor.getUser().getId())).thenReturn(true);
 
         DoctorAvailabilityRequest req = new DoctorAvailabilityRequest();
         req.setDoctorId(1L);
@@ -223,5 +249,135 @@ class DoctorAvailabilityServiceTest {
 
         verify(doctorAvailabilityRepository, never()).save(any());
         verify(auditLogService, never()).logEvent(any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void createAvailabilityRejectsUnapprovedApplicationAndStaleAdmin() {
+        Doctor doctor = createDoctor(1L, "doc@test.com");
+        when(doctorRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(doctor));
+        when(userRepository.findRoleById(account("admin@test.invalid").id())).thenReturn(Optional.of(Role.PATIENT));
+
+        DoctorAvailabilityRequest req = new DoctorAvailabilityRequest();
+        req.setDoctorId(1L);
+        req.setDate(LocalDate.now().plusDays(1));
+        req.setStartTime(LocalTime.of(9, 0));
+        req.setEndTime(LocalTime.of(10, 0));
+
+        // Unstubbed application mock fails closed for doctor caller
+        assertThatThrownBy(() -> service.createAvailability(req, account("doc@test.com"), false))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Doctor application must be approved before availability can be managed");
+
+        // Stale admin claim fails closed
+        assertThatThrownBy(() -> service.createAvailability(req, account("admin@test.invalid"), true))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Admin access is required");
+
+        // Valid admin still cannot create availability for unapproved doctor
+        when(userRepository.findRoleById(account("admin@test.invalid").id())).thenReturn(Optional.of(Role.ADMIN));
+        assertThatThrownBy(() -> service.createAvailability(req, account("admin@test.invalid"), true))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Doctor application must be approved before availability can be managed");
+    }
+
+    @Test
+    void schedulingClockZoneDeterminesPastDateBoundaryInsteadOfJvmDefaultZone() {
+        // 2099-06-10T20:00:00Z is already 2099-06-11 in Asia/Kolkata (+05:30).
+        Clock kolkataAfterMidnightClock = Clock.fixed(
+                Instant.parse("2099-06-10T20:00:00Z"),
+                ZoneId.of("Asia/Kolkata"));
+        DoctorAvailabilityService kolkataService = new DoctorAvailabilityService(
+                doctorAvailabilityRepository,
+                doctorRepository,
+                appointmentSlotRepository,
+                appointmentRepository,
+                doctorLocationRepository,
+                auditLogService,
+                userRepository,
+                doctorApplicationRepository,
+                kolkataAfterMidnightClock);
+
+        Doctor doctor = createDoctor(1L, "doc@test.com");
+        when(doctorRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(doctor));
+        when(doctorApplicationRepository.isEligibleForDoctorOperations(doctor.getUser().getId())).thenReturn(true);
+
+        DoctorAvailabilityRequest previousKolkataDay = new DoctorAvailabilityRequest();
+        previousKolkataDay.setDoctorId(1L);
+        previousKolkataDay.setDate(LocalDate.of(2099, 6, 10));
+        previousKolkataDay.setStartTime(LocalTime.of(9, 0));
+        previousKolkataDay.setEndTime(LocalTime.of(10, 0));
+
+        assertThatThrownBy(() -> kolkataService.createAvailability(previousKolkataDay, account("doc@test.com"), false))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessage("Availability date cannot be in the past");
+
+        DoctorAvailability avail = new DoctorAvailability();
+        avail.setId(77L);
+        when(appointmentSlotRepository.findAvailabilityIdsWithRetiredAvailableSlots(
+                java.util.List.of(77L), LocalDate.of(2099, 6, 11), LocalTime.of(1, 30)))
+                .thenReturn(java.util.List.of(77L));
+        assertThat(kolkataService.findRetiredAvailabilityIds(java.util.List.of(avail))).containsExactly(77L);
+    }
+
+    @Test
+    void createAndUpdateAvailabilityAbortAfterLockWaitIfSessionWasRevoked() {
+        var registry = new com.harsh.hospitalmanagement.websocket.HttpSessionRevocationRegistry();
+        DoctorAvailabilityService guardedService = new DoctorAvailabilityService(
+                doctorAvailabilityRepository,
+                doctorRepository,
+                appointmentSlotRepository,
+                appointmentRepository,
+                doctorLocationRepository,
+                auditLogService,
+                userRepository,
+                doctorApplicationRepository,
+                Clock.system(ZoneId.of("Asia/Kolkata")),
+                registry);
+
+        Doctor doctor = createDoctor(1L, "doc@test.com");
+        DoctorAvailabilityRequest req = new DoctorAvailabilityRequest();
+        req.setDoctorId(1L);
+        req.setDate(LocalDate.now().plusDays(1));
+        req.setStartTime(LocalTime.of(9, 0));
+        req.setEndTime(LocalTime.of(10, 0));
+
+        var sessionCreate = new org.springframework.mock.web.MockHttpSession();
+        var requestCreate = new org.springframework.mock.web.MockHttpServletRequest();
+        requestCreate.setSession(sessionCreate);
+        when(doctorRepository.findByIdForUpdate(1L)).thenAnswer(invocation -> {
+            registry.markSessionRevoked(sessionCreate.getId());
+            return Optional.of(doctor);
+        });
+
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+                new org.springframework.web.context.request.ServletRequestAttributes(requestCreate));
+        try {
+            assertThatThrownBy(() -> guardedService.createAvailability(req, account("doc@test.com"), false))
+                    .isInstanceOf(ConflictException.class)
+                    .hasMessage("Your signed-in session expired or changed. Please sign in and try again.");
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+        }
+
+        var sessionUpdate = new org.springframework.mock.web.MockHttpSession();
+        var requestUpdate = new org.springframework.mock.web.MockHttpServletRequest();
+        requestUpdate.setSession(sessionUpdate);
+        when(doctorAvailabilityRepository.findDoctorIdById(99L)).thenReturn(Optional.of(1L));
+        when(doctorRepository.findByIdForUpdate(1L)).thenAnswer(invocation -> {
+            registry.markSessionRevoked(sessionUpdate.getId());
+            return Optional.of(doctor);
+        });
+
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+                new org.springframework.web.context.request.ServletRequestAttributes(requestUpdate));
+        try {
+            assertThatThrownBy(() -> guardedService.updateAvailability(99L, req, account("doc@test.com"), false))
+                    .isInstanceOf(ConflictException.class)
+                    .hasMessage("Your signed-in session expired or changed. Please sign in and try again.");
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+        }
+
+        verify(doctorAvailabilityRepository, never()).save(any());
     }
 }

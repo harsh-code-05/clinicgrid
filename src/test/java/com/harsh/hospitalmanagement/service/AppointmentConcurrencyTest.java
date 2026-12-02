@@ -14,6 +14,8 @@ import com.harsh.hospitalmanagement.exception.BadRequestException;
 import com.harsh.hospitalmanagement.exception.ConflictException;
 import com.harsh.hospitalmanagement.repository.AppointmentRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
+import com.harsh.hospitalmanagement.repository.UserRepository;
+import com.harsh.hospitalmanagement.security.LocalAccount;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -70,6 +72,9 @@ class AppointmentConcurrencyTest {
     private DoctorRepository doctorRepository;
 
     @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
     private EntityManager entityManager;
 
     @Autowired
@@ -92,6 +97,7 @@ class AppointmentConcurrencyTest {
     void concurrentCancellations_onlyReleaseTheSlotAuditOnceAndReturnIdempotently() throws Exception {
         reset(auditLogService);
         TransactionTemplate transactions = new TransactionTemplate(transactionManager);
+        LocalAccount admin = ensureAdminAccount(transactions);
         Long appointmentId = transactions.execute(ignored -> createConfirmedAppointment(LocalDate.now().plusDays(1)));
         CountDownLatch winnerHasLock = new CountDownLatch(1);
         CountDownLatch contenderStarted = new CountDownLatch(1);
@@ -105,14 +111,14 @@ class AppointmentConcurrencyTest {
                 winnerHasLock.countDown();
                 await(releaseWinner);
                 return appointmentService.cancelAppointment(
-                        appointmentId, account("admin@test.invalid"), "ROLE_ADMIN", "First reason");
+                        appointmentId, admin, "ROLE_ADMIN", "First reason");
             }));
             assertThat(winnerHasLock.await(5, TimeUnit.SECONDS)).isTrue();
 
             Future<Appointment> contender = executor.submit(() -> {
                 contenderStarted.countDown();
                 return appointmentService.cancelAppointment(
-                        appointmentId, account("admin@test.invalid"), "ROLE_ADMIN", "Second retry reason");
+                        appointmentId, admin, "ROLE_ADMIN", "Second retry reason");
             });
             assertThat(contenderStarted.await(5, TimeUnit.SECONDS)).isTrue();
             assertThrows(TimeoutException.class, () -> contender.get(300, TimeUnit.MILLISECONDS),
@@ -144,6 +150,7 @@ class AppointmentConcurrencyTest {
     void cancellationRollsBackAppointmentAndSlotMutations_whenAuditLoggingFails() {
         reset(auditLogService);
         TransactionTemplate transactions = new TransactionTemplate(transactionManager);
+        LocalAccount admin = ensureAdminAccount(transactions);
         Long appointmentId = transactions.execute(ignored -> createConfirmedAppointment(LocalDate.now().plusDays(1)));
 
         doThrow(new IllegalStateException("Audit write failed"))
@@ -151,7 +158,7 @@ class AppointmentConcurrencyTest {
 
         try {
             assertThatThrownBy(() -> appointmentService.cancelAppointment(
-                    appointmentId, account("admin@test.invalid"), "ROLE_ADMIN", "Need reschedule"))
+                    appointmentId, admin, "ROLE_ADMIN", "Need reschedule"))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessage("Audit write failed");
 
@@ -236,9 +243,22 @@ class AppointmentConcurrencyTest {
     }
 
     private Appointment transition(Long appointmentId, boolean completes) {
+        LocalAccount admin = ensureAdminAccount(new TransactionTemplate(transactionManager));
         return completes
-                ? appointmentService.completeAppointment(appointmentId, account("admin@test.invalid"), "ROLE_ADMIN")
-                : appointmentService.cancelAppointment(appointmentId, account("admin@test.invalid"), "ROLE_ADMIN");
+                ? appointmentService.completeAppointment(appointmentId, admin, "ROLE_ADMIN")
+                : appointmentService.cancelAppointment(appointmentId, admin, "ROLE_ADMIN");
+    }
+
+    private LocalAccount ensureAdminAccount(TransactionTemplate transactions) {
+        return transactions.execute(ignored -> userRepository.findByEmail("admin@test.invalid")
+                .map(user -> new LocalAccount(user.getId(), user.getEmail()))
+                .orElseGet(() -> {
+                    User admin = new User();
+                    admin.setEmail("admin@test.invalid");
+                    admin.setRole(Role.ADMIN);
+                    User saved = userRepository.saveAndFlush(admin);
+                    return new LocalAccount(saved.getId(), saved.getEmail());
+                }));
     }
 
     private Long createConfirmedAppointment(LocalDate slotDate) {

@@ -199,8 +199,297 @@ Describe "HMS Neon Deployment Script Preflight Safety Tests" {
                 "-DbHost", "ep-weathered-wind-12345.us-east-2.aws.neon.tech"
             )
             $res.ExitCode | Should Be 0
-            $res.Output | Should Match "Successfully verified 9 canonical migrations and SHA-256 byte checksums against manifest"
+            $res.Output | Should Match "Successfully verified 10 canonical migrations and SHA-256 byte checksums against manifest"
             $res.Output | Should Match "Validation passed"
+        }
+    }
+
+    Context "-OnlyVersion enforcement and single-migration payload" {
+        It "Rejects -OnlyVersion below 2 via parameter range validation" {
+            $res = Invoke-DeployScriptCapture -ArgumentList @(
+                "-ValidateOnly",
+                "-OnlyVersion", "1",
+                "-DatabaseName", "hms_prod_neon",
+                "-MigrationUser", "hms_mig_role",
+                "-ApplicationUser", "hms_app_role",
+                "-ExpectedDatabaseOid", "30500",
+                "-ConfirmTarget", "hms_prod_neon:30500",
+                "-DbHost", "ep-weathered-wind-12345.us-east-2.aws.neon.tech"
+            )
+            $res.ExitCode | Should Not Be 0
+            $res.Output | Should Match "OnlyVersion"
+        }
+
+        It "Rejects non-final -OnlyVersion such as version 9" {
+            $res = Invoke-DeployScriptCapture -ArgumentList @(
+                "-ValidateOnly",
+                "-OnlyVersion", "9",
+                "-DatabaseName", "hms_prod_neon",
+                "-MigrationUser", "hms_mig_role",
+                "-ApplicationUser", "hms_app_role",
+                "-ExpectedDatabaseOid", "30500",
+                "-ConfirmTarget", "hms_prod_neon:30500",
+                "-DbHost", "ep-weathered-wind-12345.us-east-2.aws.neon.tech"
+            )
+            $res.ExitCode | Should Not Be 0
+            $res.Output | Should Match "OnlyVersion must select the final migration in the canonical manifest"
+        }
+
+        It "Accepts final version under ValidateOnly mode" {
+            $res = Invoke-DeployScriptCapture -ArgumentList @(
+                "-ValidateOnly",
+                "-OnlyVersion", "10",
+                "-DatabaseName", "hms_prod_neon",
+                "-MigrationUser", "hms_mig_role",
+                "-ApplicationUser", "hms_app_role",
+                "-ExpectedDatabaseOid", "30500",
+                "-ConfirmTarget", "hms_prod_neon:30500",
+                "-DbHost", "ep-weathered-wind-12345.us-east-2.aws.neon.tech"
+            )
+            $res.ExitCode | Should Be 0
+            $res.Output | Should Match "Validation passed"
+        }
+
+        It "Emits single-migration ledger preflight, 2s lock timeout, DISCO-03 only, and omits bootstrap and grants when -OnlyVersion 10 is applied" {
+            $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("hms-neon-onlyver-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+            try {
+                $sqlOut = Join-Path $tempDir "captured.sql"
+                $mockPsql = Join-Path $tempDir "mock-psql.cmd"
+                Set-Content -LiteralPath $mockPsql -Encoding Ascii -Value '@echo off
+powershell.exe -NoProfile -Command "[IO.File]::WriteAllText($env:HMS_TEST_SQL_OUT, [Console]::In.ReadToEnd())"'
+
+                $res = Invoke-DeployScriptCapture -ArgumentList @(
+                    "-OnlyVersion", "10",
+                    "-DatabaseName", "hms_prod_neon",
+                    "-MigrationUser", "hms_mig_role",
+                    "-ApplicationUser", "hms_app_role",
+                    "-ExpectedDatabaseOid", "30500",
+                    "-ConfirmTarget", "hms_prod_neon:30500",
+                    "-DbHost", "ep-weathered-wind-12345.us-east-2.aws.neon.tech",
+                    "-PsqlPath", $mockPsql
+                ) -EnvVars @{
+                    HMS_MIGRATION_PASSWORD = "synthetic-test-password"
+                    HMS_TEST_SQL_OUT = $sqlOut
+                }
+                $res.ExitCode | Should Be 0
+                Test-Path -LiteralPath $sqlOut | Should Be $true
+                $sql = Get-Content -LiteralPath $sqlOut -Raw
+                $sql | Should Match "Single-migration execution requires an attested deployment database"
+                $sql | Should Match "NOT IN \(10 - 1, 10\)"
+                $sql | Should Match "SET LOCAL lock_timeout TO '2s';"
+                $sql | Should Match "\\echo Applying DISCO-03"
+                $sql | Should Not Match "\\echo Applying BASELINE"
+                $sql | Should Not Match "\\echo Applying BILL-01"
+                $sql | Should Not Match "CREATE SCHEMA hms_migration;"
+                $sql | Should Not Match "GRANT USAGE ON SCHEMA public"
+            } finally {
+                if (Test-Path -LiteralPath $tempDir) {
+                    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+
+    Context "HMS_NEON_CA_FILE TLS root certificate configuration" {
+        It "Fails closed before launching psql when HMS_NEON_CA_FILE points to a missing file" {
+            $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("hms-neon-ca-miss-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+            try {
+                $marker = Join-Path $tempDir "psql-invoked.flag"
+                $mockPsql = Join-Path $tempDir "mock-psql.cmd"
+                Set-Content -LiteralPath $mockPsql -Encoding Ascii -Value '@echo off
+echo invoked > "%HMS_TEST_MARKER%"'
+                $missingCa = Join-Path $tempDir "nonexistent-ca.pem"
+
+                $res = Invoke-DeployScriptCapture -ArgumentList @(
+                    "-DatabaseName", "hms_prod_neon",
+                    "-MigrationUser", "hms_mig_role",
+                    "-ApplicationUser", "hms_app_role",
+                    "-ExpectedDatabaseOid", "30500",
+                    "-ConfirmTarget", "hms_prod_neon:30500",
+                    "-DbHost", "ep-weathered-wind-12345.us-east-2.aws.neon.tech",
+                    "-PsqlPath", $mockPsql
+                ) -EnvVars @{
+                    HMS_MIGRATION_PASSWORD = "synthetic-test-password"
+                    HMS_NEON_CA_FILE = $missingCa
+                    HMS_TEST_MARKER = $marker
+                }
+                $res.ExitCode | Should Not Be 0
+                $res.Output | Should Match "Configured HMS_NEON_CA_FILE does not point to a regular file"
+                Test-Path -LiteralPath $marker | Should Be $false
+            } finally {
+                if (Test-Path -LiteralPath $tempDir) {
+                    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+
+        It "Fails closed before launching psql when HMS_NEON_CA_FILE points to a directory" {
+            $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("hms-neon-ca-dir-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+            try {
+                $marker = Join-Path $tempDir "psql-invoked.flag"
+                $mockPsql = Join-Path $tempDir "mock-psql.cmd"
+                Set-Content -LiteralPath $mockPsql -Encoding Ascii -Value '@echo off
+echo invoked > "%HMS_TEST_MARKER%"'
+
+                $res = Invoke-DeployScriptCapture -ArgumentList @(
+                    "-DatabaseName", "hms_prod_neon",
+                    "-MigrationUser", "hms_mig_role",
+                    "-ApplicationUser", "hms_app_role",
+                    "-ExpectedDatabaseOid", "30500",
+                    "-ConfirmTarget", "hms_prod_neon:30500",
+                    "-DbHost", "ep-weathered-wind-12345.us-east-2.aws.neon.tech",
+                    "-PsqlPath", $mockPsql
+                ) -EnvVars @{
+                    HMS_MIGRATION_PASSWORD = "synthetic-test-password"
+                    HMS_NEON_CA_FILE = $tempDir
+                    HMS_TEST_MARKER = $marker
+                }
+                $res.ExitCode | Should Not Be 0
+                $res.Output | Should Match "Configured HMS_NEON_CA_FILE does not point to a regular file"
+                Test-Path -LiteralPath $marker | Should Be $false
+            } finally {
+                if (Test-Path -LiteralPath $tempDir) {
+                    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+
+        It "Sets PGSSLROOTCERT to HMS_NEON_CA_FILE and enforces verify-full when configured, and falls back to system when unset" {
+            $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("hms-neon-ca-ok-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+            try {
+                $caFile = Join-Path $tempDir "neon-test-ca.pem"
+                Set-Content -LiteralPath $caFile -Encoding Ascii -Value "SYNTHETIC-CA-FIXTURE"
+                $envOut = Join-Path $tempDir "env.txt"
+                $mockPsql = Join-Path $tempDir "mock-psql.cmd"
+                Set-Content -LiteralPath $mockPsql -Encoding Ascii -Value '@echo off
+powershell.exe -NoProfile -Command "[void][Console]::In.ReadToEnd(); [IO.File]::WriteAllText($env:HMS_TEST_ENV_OUT, \"PGSSLMODE=$env:PGSSLMODE`nPGSSLROOTCERT=$env:PGSSLROOTCERT\")"'
+
+                $resCustom = Invoke-DeployScriptCapture -ArgumentList @(
+                    "-DatabaseName", "hms_prod_neon",
+                    "-MigrationUser", "hms_mig_role",
+                    "-ApplicationUser", "hms_app_role",
+                    "-ExpectedDatabaseOid", "30500",
+                    "-ConfirmTarget", "hms_prod_neon:30500",
+                    "-DbHost", "ep-weathered-wind-12345.us-east-2.aws.neon.tech",
+                    "-PsqlPath", $mockPsql
+                ) -EnvVars @{
+                    HMS_MIGRATION_PASSWORD = "synthetic-test-password"
+                    HMS_NEON_CA_FILE = $caFile
+                    HMS_TEST_ENV_OUT = $envOut
+                }
+                $resCustom.ExitCode | Should Be 0
+                $capturedCustom = Get-Content -LiteralPath $envOut -Raw
+                $capturedCustom | Should Match "PGSSLMODE=verify-full"
+                $capturedCustom | Should Match ([regex]::Escape("PGSSLROOTCERT=$caFile"))
+
+                Remove-Item -LiteralPath $envOut -Force
+                $resSystem = Invoke-DeployScriptCapture -ArgumentList @(
+                    "-DatabaseName", "hms_prod_neon",
+                    "-MigrationUser", "hms_mig_role",
+                    "-ApplicationUser", "hms_app_role",
+                    "-ExpectedDatabaseOid", "30500",
+                    "-ConfirmTarget", "hms_prod_neon:30500",
+                    "-DbHost", "ep-weathered-wind-12345.us-east-2.aws.neon.tech",
+                    "-PsqlPath", $mockPsql
+                ) -EnvVars @{
+                    HMS_MIGRATION_PASSWORD = "synthetic-test-password"
+                    HMS_NEON_CA_FILE = ""
+                    HMS_TEST_ENV_OUT = $envOut
+                }
+                $resSystem.ExitCode | Should Be 0
+                $capturedSystem = Get-Content -LiteralPath $envOut -Raw
+                $capturedSystem | Should Match "PGSSLMODE=verify-full"
+                $capturedSystem | Should Match "PGSSLROOTCERT=system"
+            } finally {
+                if (Test-Path -LiteralPath $tempDir) {
+                    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+
+        It "Verifies runtime role privileges even when -OnlyVersion is supplied" {
+            $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("hms-neon-onlyver-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+            try {
+                $stdinCapture = Join-Path $tempDir "stdin.sql"
+                $mockPsql = Join-Path $tempDir "mock-psql.cmd"
+                Set-Content -LiteralPath $mockPsql -Encoding Ascii -Value '@echo off
+powershell.exe -NoProfile -Command "$s = [Console]::In.ReadToEnd(); [IO.File]::AppendAllText($env:HMS_TEST_SQL_OUT, $s)"'
+
+                $res = Invoke-DeployScriptCapture -ArgumentList @(
+                    "-DatabaseName", "hms_prod_neon",
+                    "-MigrationUser", "hms_mig_role",
+                    "-ApplicationUser", "hms_app_role",
+                    "-ExpectedDatabaseOid", "30500",
+                    "-ConfirmTarget", "hms_prod_neon:30500",
+                    "-DbHost", "ep-weathered-wind-12345.us-east-2.aws.neon.tech",
+                    "-OnlyVersion", "10",
+                    "-PsqlPath", $mockPsql
+                ) -EnvVars @{
+                    HMS_MIGRATION_PASSWORD = "synthetic-test-password"
+                    HMS_TEST_SQL_OUT = $stdinCapture
+                }
+                $res.ExitCode | Should Be 0
+                $sql = Get-Content -LiteralPath $stdinCapture -Raw
+                $sql | Should Match "has_schema_privilege\('hms_app_role', 'hms_migration', 'USAGE'\)"
+                $sql | Should Match "pg_has_role\('hms_app_role', r\.oid, 'SET'\)"
+                $sql | Should Match "pg_has_role\('hms_app_role', r\.oid, 'MEMBER'\)"
+                $sql | Should Match "d\.datdba = r\.oid\s+OR has_database_privilege\(r\.oid, current_database\(\), 'CREATE'\)"
+                $sql | Should Match "n\.nspowner = r\.oid\s+OR has_schema_privilege\(r\.oid, n\.nspname, 'CREATE'\)"
+                $sql | Should Match "NOT LIKE 'pg!_%' ESCAPE '!'"
+                $sql | Should Match "pg_catalog\.pg_type t[\s\S]*t\.typowner = r\.oid"
+                $sql | Should Match "has_sequence_privilege\('hms_app_role', seq\.fqname, 'USAGE'\)"
+                $sql | Should Match "has_table_privilege\('hms_app_role', 'hms_migration\.migration_ledger', 'SELECT'\)"
+                $sql | Should Match "has_table_privilege\('hms_app_role', 'hms_migration\.migration_ledger', 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'\)"
+                $sql | Should Match "has_column_privilege\(r\.oid, a\.attrelid, a\.attnum, 'UPDATE'\)"
+                $sql | Should Match "FROM hms_migration\.release_target\)\s*<>\s*1"
+            } finally {
+                if (Test-Path -LiteralPath $tempDir) {
+                    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+
+        It "Verifies runtime role privileges after applying grants during default full deployment" {
+            $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("hms-neon-full-role-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+            try {
+                $sqlOut = Join-Path $tempDir "captured-full.sql"
+                $mockPsql = Join-Path $tempDir "mock-psql.cmd"
+                Set-Content -LiteralPath $mockPsql -Encoding Ascii -Value '@echo off
+powershell.exe -NoProfile -Command "[IO.File]::WriteAllText($env:HMS_TEST_SQL_OUT, [Console]::In.ReadToEnd())"'
+
+                $res = Invoke-DeployScriptCapture -ArgumentList @(
+                    "-DatabaseName", "hms_prod_neon",
+                    "-MigrationUser", "hms_mig_role",
+                    "-ApplicationUser", "hms_app_role",
+                    "-ExpectedDatabaseOid", "30500",
+                    "-ConfirmTarget", "hms_prod_neon:30500",
+                    "-DbHost", "ep-weathered-wind-12345.us-east-2.aws.neon.tech",
+                    "-PsqlPath", $mockPsql
+                ) -EnvVars @{
+                    HMS_MIGRATION_PASSWORD = "synthetic-test-password"
+                    HMS_TEST_SQL_OUT = $sqlOut
+                }
+                $res.ExitCode | Should Be 0
+                Test-Path -LiteralPath $sqlOut | Should Be $true
+                $sql = Get-Content -LiteralPath $sqlOut -Raw
+                $grantPos = $sql.IndexOf('GRANT USAGE ON SCHEMA public TO "hms_app_role"')
+                $verifyPos = $sql.LastIndexOf('$runtime_role_verify$')
+                $grantPos | Should BeGreaterThan -1
+                $verifyPos | Should BeGreaterThan $grantPos
+                $sql | Should Match "has_database_privilege\(r\.oid, current_database\(\), 'CREATE'\)"
+                $sql | Should Match "has_schema_privilege\(r\.oid, n\.nspname, 'CREATE'\)"
+                $sql | Should Match "has_column_privilege\(r\.oid, a\.attrelid, a\.attnum, 'UPDATE'\)"
+            } finally {
+                if (Test-Path -LiteralPath $tempDir) {
+                    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
     }
 }

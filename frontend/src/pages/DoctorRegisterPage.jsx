@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import api from '../api/axios';
-import { mutationErrorMessage } from '../api/responseValidation';
+import { mutationErrorMessage, requirePracticeDistrictDirectory } from '../api/responseValidation';
 import { useAuth } from '../context/useAuth';
 import './RegisterPage.css';
 
@@ -17,10 +17,14 @@ export default function DoctorRegisterPage() {
     specializationId: '',
     qualification: '',
     experience: '',
+    practiceStateCode: '',
+    practiceDistrictCode: '',
   });
 
   const [specializations, setSpecializations] = useState([]);
   const [specializationsLoading, setSpecializationsLoading] = useState(true);
+  const [practiceDirectory, setPracticeDirectory] = useState({ states: [], status: 'loading' });
+  const [directoryAttempt, setDirectoryAttempt] = useState(0);
   const [showPassword, setShowPassword] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -55,6 +59,21 @@ export default function DoctorRegisterPage() {
     };
   }, []);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    async function loadPracticeDirectory() {
+      try {
+        const response = await api.get('/v2/discovery/districts', { signal: controller.signal });
+        const states = requirePracticeDistrictDirectory(response);
+        if (!controller.signal.aborted) setPracticeDirectory({ states, status: 'ready' });
+      } catch {
+        if (!controller.signal.aborted) setPracticeDirectory({ states: [], status: 'error' });
+      }
+    }
+    loadPracticeDirectory();
+    return () => controller.abort();
+  }, [directoryAttempt]);
+
   // If already logged in, redirect
   if (!loading && user) {
     return <Navigate to="/doctor" replace />;
@@ -63,6 +82,17 @@ export default function DoctorRegisterPage() {
   const handleChange = (e) => {
     const { name, value } = e.target;
     setFormData((prev) => ({ ...prev, [name]: value }));
+  };
+
+  const districts = practiceDirectory.states.find((state) => String(state.code) === formData.practiceStateCode)?.districts ?? [];
+  const handlePracticeStateChange = (event) => {
+    const practiceStateCode = event.target.value;
+    setFormData((prev) => ({ ...prev, practiceStateCode, practiceDistrictCode: '' }));
+  };
+
+  const retryPracticeDirectory = () => {
+    setPracticeDirectory({ states: [], status: 'loading' });
+    setDirectoryAttempt((attempt) => attempt + 1);
   };
 
   const validateForm = () => {
@@ -93,6 +123,14 @@ export default function DoctorRegisterPage() {
       return 'Years of experience must be a non-negative number.';
     }
 
+    if (practiceDirectory.status !== 'ready') {
+      return 'Practice state and district options are currently unavailable.';
+    }
+    if (districts.length === 0) return 'Please select your practice state.';
+    if (!districts.some((district) => String(district.code) === formData.practiceDistrictCode)) {
+      return 'Please select a practice district in your chosen state.';
+    }
+
     return null;
   };
 
@@ -117,6 +155,8 @@ export default function DoctorRegisterPage() {
         specializationId: Number(formData.specializationId),
         qualification: formData.qualification.trim(),
         experience: Number(formData.experience),
+        practiceStateCode: Number(formData.practiceStateCode),
+        practiceDistrictCode: Number(formData.practiceDistrictCode),
       };
 
       const response = await api.post('/auth/register/doctor', payload);
@@ -319,6 +359,51 @@ export default function DoctorRegisterPage() {
               />
             </div>
           </div>
+
+          <div className="form-row">
+            <div className="form-group">
+              <label htmlFor="practiceStateCode">Practice State *</label>
+              <select
+                id="practiceStateCode"
+                name="practiceStateCode"
+                className="form-select"
+                value={formData.practiceStateCode}
+                onChange={handlePracticeStateChange}
+                disabled={isSubmitting || practiceDirectory.status !== 'ready'}
+                required
+              >
+                <option value="">
+                  {practiceDirectory.status === 'loading' ? 'Loading states…' : 'Select a state or union territory'}
+                </option>
+                {practiceDirectory.states.map((state) => (
+                  <option key={state.code} value={state.code}>{state.name}</option>
+                ))}
+              </select>
+            </div>
+            <div className="form-group">
+              <label htmlFor="practiceDistrictCode">Practice District *</label>
+              <select
+                id="practiceDistrictCode"
+                name="practiceDistrictCode"
+                className="form-select"
+                value={formData.practiceDistrictCode}
+                onChange={handleChange}
+                disabled={isSubmitting || districts.length === 0}
+                required
+              >
+                <option value="">{districts.length ? 'Select a district' : 'Select a state first'}</option>
+                {districts.map((district) => (
+                  <option key={district.code} value={district.code}>{district.name}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+          {practiceDirectory.status === 'error' && (
+            <div className="register-error" role="alert">
+              <p>Practice states and districts could not be loaded.</p>
+              <button type="button" onClick={retryPracticeDirectory}>Retry</button>
+            </div>
+          )}
 
           <button
             type="submit"

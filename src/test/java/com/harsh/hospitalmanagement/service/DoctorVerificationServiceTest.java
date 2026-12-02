@@ -13,6 +13,7 @@ import com.harsh.hospitalmanagement.exception.ConflictException;
 import com.harsh.hospitalmanagement.exception.DocumentIntegrityException;
 import com.harsh.hospitalmanagement.exception.DocumentStorageUnavailableException;
 import com.harsh.hospitalmanagement.repository.AppointmentSlotRepository;
+import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
 import com.harsh.hospitalmanagement.repository.DoctorVerificationDocumentRepository;
 import com.harsh.hospitalmanagement.repository.DoctorVerificationHistoryRepository;
@@ -69,6 +70,7 @@ class DoctorVerificationServiceTest {
     @Mock private DoctorVerificationHistoryRepository history;
     @Mock private AppointmentSlotRepository slots;
     @Mock private DoctorRepository doctors;
+    @Mock private DoctorApplicationRepository applications;
     @Mock private DoctorVerificationDocumentRepository documents;
     @Mock private DocumentStorage documentStorage;
     @Mock private Authentication authentication;
@@ -82,11 +84,16 @@ class DoctorVerificationServiceTest {
 
     @BeforeEach
     void setUp() throws IOException {
-        service = new DoctorVerificationService(access, history, slots, doctors, documents, documentStorage);
+        service = new DoctorVerificationService(access, history, slots, doctors, applications, documents, documentStorage, null);
         validPng = new VerificationImageValidator().validate(
                 "image/png", new ByteArrayInputStream(createPngBytes()));
+        User doctorUser = new User();
+        doctorUser.setId(420L);
+        doctorUser.setEmail("doc42@example.invalid");
+        doctorUser.setRole(Role.DOCTOR);
         doctor = new Doctor();
         doctor.setId(DOCTOR_ID);
+        doctor.setUser(doctorUser);
         doctor.setRegistrationNumber("REG-OLD");
         doctor.setMedicalCouncil("Original Council");
         doctor.setRegistrationYear(2019);
@@ -102,8 +109,10 @@ class DoctorVerificationServiceTest {
                 QUALIFICATION_UUID, doctor, VerificationDocumentKind.QUALIFICATION, QUALIFICATION_KEY,
                 validPng.contentType(), validPng.size(), validPng.sha256Hex(), Instant.now());
 
-        when(access.requireManager(DOCTOR_ID, authentication))
+        lenient().when(access.requireManager(DOCTOR_ID, authentication))
                 .thenReturn(new DoctorManagementAccess.Access(doctor, actor));
+        lenient().when(applications.isNotRejectedApplication(420L)).thenReturn(true);
+        lenient().when(applications.isEligibleForDoctorOperations(420L)).thenReturn(true);
         lenient().when(documents.findByDoctorIdAndDocumentKindAndRetiredAtIsNull(DOCTOR_ID, VerificationDocumentKind.ID_PROOF))
                 .thenReturn(Optional.of(idProofDoc));
         lenient().when(documents.findByDoctorIdAndDocumentKindAndRetiredAtIsNull(DOCTOR_ID, VerificationDocumentKind.QUALIFICATION))
@@ -182,7 +191,8 @@ class DoctorVerificationServiceTest {
                 .hasMessageNotContaining(QUALIFICATION_KEY)
                 .hasMessageNotContaining("b".repeat(16));
 
-        var disabledService = new DoctorVerificationService(access, history, slots, doctors, documents, null);
+        var disabledService = new DoctorVerificationService(
+                access, history, slots, doctors, applications, documents, null, null);
         assertThatThrownBy(() -> disabledService.transition(DOCTOR_ID, VerificationStatus.SUBMITTED, null, authentication))
                 .isInstanceOf(DocumentStorageUnavailableException.class);
     }
@@ -286,6 +296,34 @@ class DoctorVerificationServiceTest {
         assertThat(doctor.getVerificationStatus()).isEqualTo(VerificationStatus.VERIFIED);
         verify(slots, never()).retireVersionedOffers(any());
         verify(history, never()).save(any());
+    }
+
+    @Test
+    void verificationApprovalFailsClosedWhenApplicationPendingOrRejectedOrRoleNotDoctor() {
+        doctor.setVerificationStatus(VerificationStatus.UNDER_REVIEW);
+        actor.setRole(Role.ADMIN);
+        when(history.findByDoctor_IdOrderByOccurredAtDescIdDesc(DOCTOR_ID)).thenReturn(List.of());
+        String version = DoctorVerificationService.computeReviewVersion(doctor, List.of());
+
+        when(applications.isEligibleForDoctorOperations(420L)).thenReturn(false);
+        assertThatThrownBy(() -> service.transition(
+                DOCTOR_ID, VerificationStatus.VERIFIED, null, version, authentication))
+                .isInstanceOf(ConflictException.class)
+                .hasMessage("Doctor application must be approved before verification approval");
+
+        doctor.getUser().setRole(Role.PATIENT);
+        assertThatThrownBy(() -> service.transition(
+                DOCTOR_ID, VerificationStatus.VERIFIED, null, version, authentication))
+                .isInstanceOf(com.harsh.hospitalmanagement.exception.ForbiddenException.class)
+                .hasMessage("Doctor role is required before verification approval");
+
+        doctor.getUser().setRole(Role.DOCTOR);
+        when(applications.isNotRejectedApplication(420L)).thenReturn(false);
+        assertThatThrownBy(() -> service.transition(
+                DOCTOR_ID, VerificationStatus.VERIFIED, null, version, authentication))
+                .isInstanceOf(ConflictException.class)
+                .hasMessage("Rejected doctor application cannot undergo verification");
+        assertThat(doctor.getVerificationStatus()).isEqualTo(VerificationStatus.UNDER_REVIEW);
     }
 
     private static byte[] createPngBytes() throws IOException {

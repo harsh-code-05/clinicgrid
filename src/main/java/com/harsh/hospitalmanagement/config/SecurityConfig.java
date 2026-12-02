@@ -1,5 +1,8 @@
 package com.harsh.hospitalmanagement.config;
 
+import com.harsh.hospitalmanagement.entity.User;
+import com.harsh.hospitalmanagement.enums.Role;
+import com.harsh.hospitalmanagement.repository.UserRepository;
 import com.harsh.hospitalmanagement.service.CustomOidcUserService;
 import com.harsh.hospitalmanagement.service.CustomUserDetailsService;
 import com.harsh.hospitalmanagement.security.LocalAccount;
@@ -11,6 +14,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
@@ -19,23 +23,31 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.authentication.dao.DaoAuthenticationProvider;
 import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken;
 import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
 import org.springframework.security.oauth2.client.web.OAuth2AuthorizationRequestRedirectFilter;
 import com.harsh.hospitalmanagement.security.StateBoundAuthorizationRequestRepository;
+import com.harsh.hospitalmanagement.websocket.HttpSessionRevocationRegistry;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.security.web.access.AccessDeniedHandlerImpl;
 import org.springframework.security.web.authentication.AnonymousAuthenticationFilter;
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint;
 import org.springframework.security.web.authentication.logout.HttpStatusReturningLogoutSuccessHandler;
+import org.springframework.security.web.authentication.logout.LogoutFilter;
 import org.springframework.security.web.authentication.session.ChangeSessionIdAuthenticationStrategy;
 import org.springframework.security.web.authentication.session.CompositeSessionAuthenticationStrategy;
+import org.springframework.security.web.authentication.session.SessionAuthenticationException;
 import org.springframework.security.web.authentication.session.SessionAuthenticationStrategy;
 import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
 import org.springframework.security.web.context.SecurityContextRepository;
@@ -51,6 +63,7 @@ import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.WebUtils;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -61,10 +74,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 @Configuration
 public class SecurityConfig {
+
+    public static final String ACTIVE_SESSION_ID_ATTR = SecurityConfig.class.getName() + ".ACTIVE_SESSION_ID";
+    public static final String ACTIVE_SESSION_STORED_PRINCIPAL_ATTR =
+            SecurityConfig.class.getName() + ".ACTIVE_SESSION_STORED_PRINCIPAL";
+    public static final String ACTIVE_SESSION_REVOCATION_REGISTRY_ATTR =
+            SecurityConfig.class.getName() + ".ACTIVE_SESSION_REVOCATION_REGISTRY";
 
     @Bean
     public PasswordEncoder passwordEncoder() {
@@ -85,7 +105,23 @@ public class SecurityConfig {
     }
     @Bean
     public SecurityContextRepository securityContextRepository() {
-        return new HttpSessionSecurityContextRepository();
+        return new HttpSessionSecurityContextRepository() {
+            @Override
+            public void saveContext(SecurityContext context, HttpServletRequest request, HttpServletResponse response) {
+                HttpSession session = request != null ? request.getSession(false) : null;
+                if (session == null) {
+                    super.saveContext(context, request, response);
+                    return;
+                }
+                try {
+                    synchronized (WebUtils.getSessionMutex(session)) {
+                        super.saveContext(context, request, response);
+                    }
+                } catch (IllegalStateException invalidated) {
+                    // Session invalidated concurrently before or during context save.
+                }
+            }
+        };
     }
 
     @Bean
@@ -150,7 +186,8 @@ public class SecurityConfig {
         ));
         configuration.setExposedHeaders(List.of(
                 "X-CSRF-TOKEN",
-                "Content-Disposition"
+                "Content-Disposition",
+                "X-HMS-Scheduling-Zone"
         ));
         configuration.setAllowCredentials(true);
         configuration.setMaxAge(3600L);
@@ -158,6 +195,33 @@ public class SecurityConfig {
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/**", configuration);
         return source;
+    }
+
+    public SecurityFilterChain securityFilterChain(
+            HttpSecurity http,
+            SecurityContextRepository securityContextRepository,
+            CsrfTokenRepository csrfTokens,
+            CustomOidcUserService customOidcUserService,
+            CorsConfigurationSource corsConfigurationSource,
+            ObjectProvider<ClientRegistrationRepository> clientRegistrationRepositoryProvider,
+            @Value("${app.frontend.url:http://localhost:5173/}") String frontendUrl)
+            throws Exception {
+        return securityFilterChain(http, securityContextRepository, csrfTokens, customOidcUserService,
+                corsConfigurationSource, clientRegistrationRepositoryProvider, null, null, frontendUrl);
+    }
+
+    public SecurityFilterChain securityFilterChain(
+            HttpSecurity http,
+            SecurityContextRepository securityContextRepository,
+            CsrfTokenRepository csrfTokens,
+            CustomOidcUserService customOidcUserService,
+            CorsConfigurationSource corsConfigurationSource,
+            ObjectProvider<ClientRegistrationRepository> clientRegistrationRepositoryProvider,
+            ObjectProvider<UserRepository> userRepositoryProvider,
+            @Value("${app.frontend.url:http://localhost:5173/}") String frontendUrl)
+            throws Exception {
+        return securityFilterChain(http, securityContextRepository, csrfTokens, customOidcUserService,
+                corsConfigurationSource, clientRegistrationRepositoryProvider, userRepositoryProvider, null, frontendUrl);
     }
 
     @Bean
@@ -168,10 +232,14 @@ public class SecurityConfig {
             CustomOidcUserService customOidcUserService,
             CorsConfigurationSource corsConfigurationSource,
             ObjectProvider<ClientRegistrationRepository> clientRegistrationRepositoryProvider,
+            ObjectProvider<UserRepository> userRepositoryProvider,
+            ObjectProvider<HttpSessionRevocationRegistry> revocationRegistryProvider,
             @Value("${app.frontend.url:http://localhost:5173/}") String frontendUrl)
             throws Exception {
 
         ClientRegistrationRepository clientRegistrationRepository = clientRegistrationRepositoryProvider.getIfAvailable();
+        HttpSessionRevocationRegistry revocationRegistry =
+                revocationRegistryProvider != null ? revocationRegistryProvider.getIfAvailable() : null;
         String targetUrl = frontendUrl.endsWith("/") ? frontendUrl : frontendUrl + "/";
         var apiRequests = PathPatternRequestMatcher.withDefaults().matcher("/api/**");
         var browserLogin = new LoginUrlAuthenticationEntryPoint(targetUrl + "login");
@@ -211,25 +279,83 @@ public class SecurityConfig {
                         .logoutRequestMatcher(PathPatternRequestMatcher.withDefaults()
                                 .matcher(HttpMethod.POST, "/api/auth/logout"))
                         .deleteCookies("JSESSIONID")
+                        .addLogoutHandler((req, res, auth) -> {
+                            HttpSession session = req != null ? req.getSession(false) : null;
+                            if (revocationRegistry != null && session != null) {
+                                revocationRegistry.markSessionRevoked(session.getId());
+                            }
+                        })
                         .logoutSuccessHandler(new HttpStatusReturningLogoutSuccessHandler(HttpStatus.NO_CONTENT)))
+                .addFilterAfter(new OncePerRequestFilter() {
+                    @Override
+                    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+                                                    FilterChain chain) throws ServletException, IOException {
+                        HttpSession initialSession = request.getSession(false);
+                        String initialSessionId = initialSession != null ? initialSession.getId() : null;
+                        boolean hadStoredPrincipal = hasStoredLocalPrincipal(initialSession);
+                        if (initialSessionId != null) {
+                            request.setAttribute(ACTIVE_SESSION_ID_ATTR, initialSessionId);
+                            request.setAttribute(ACTIVE_SESSION_STORED_PRINCIPAL_ATTR, hadStoredPrincipal);
+                        }
+                        if (revocationRegistry != null) {
+                            request.setAttribute(ACTIVE_SESSION_REVOCATION_REGISTRY_ATTR, revocationRegistry);
+                            if (initialSessionId != null && revocationRegistry.isSessionRevoked(initialSessionId)) {
+                                clearSessionIfIdMatches(request, initialSessionId, revocationRegistry);
+                                chain.doFilter(request, response);
+                                return;
+                            }
+                        }
+                        chain.doFilter(request, response);
+                    }
+                }, LogoutFilter.class)
                 .addFilterBefore(new OncePerRequestFilter() {
                     @Override
                     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                                     FilterChain chain) throws ServletException, IOException {
+                        String initialSessionId = request.getAttribute(ACTIVE_SESSION_ID_ATTR) instanceof String existingId
+                                ? existingId : null;
+                        boolean hadStoredPrincipal = request.getAttribute(ACTIVE_SESSION_STORED_PRINCIPAL_ATTR) instanceof Boolean stored
+                                && stored;
+                        if (initialSessionId == null) {
+                            HttpSession initialSession = request.getSession(false);
+                            initialSessionId = initialSession != null ? initialSession.getId() : null;
+                            hadStoredPrincipal = hasStoredLocalPrincipal(initialSession);
+                            if (initialSessionId != null) {
+                                request.setAttribute(ACTIVE_SESSION_ID_ATTR, initialSessionId);
+                                request.setAttribute(ACTIVE_SESSION_STORED_PRINCIPAL_ATTR, hadStoredPrincipal);
+                            }
+                        }
+                        if (revocationRegistry != null) {
+                            request.setAttribute(ACTIVE_SESSION_REVOCATION_REGISTRY_ATTR, revocationRegistry);
+                            if (initialSessionId != null && revocationRegistry.isSessionRevoked(initialSessionId)) {
+                                clearSessionIfIdMatches(request, initialSessionId, revocationRegistry);
+                                chain.doFilter(request, response);
+                                return;
+                            }
+                        }
                         Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
-                        // Invalidate sessions from before local-ID principals were introduced.
-                        if (authentication != null && authentication.isAuthenticated()
-                                && !(authentication.getPrincipal() instanceof LocalAccount.Principal)) {
-                            SecurityContextHolder.clearContext();
-                            var session = request.getSession(false);
-                            if (session != null) {
-                                session.invalidate();
+                        if (authentication != null && authentication.isAuthenticated()) {
+                            // Invalidate sessions from before local-ID principals were introduced.
+                            if (!(authentication.getPrincipal() instanceof LocalAccount.Principal principal)) {
+                                clearSession(request, revocationRegistry);
+                            } else {
+                                UserRepository userRepository = userRepositoryProvider != null
+                                        ? userRepositoryProvider.getIfAvailable() : null;
+                                if (userRepository != null) {
+                                    synchronizeSessionWithDatabase(
+                                            request, response, authentication, principal, userRepository,
+                                            securityContextRepository, initialSessionId, hadStoredPrincipal,
+                                            revocationRegistry);
+                                }
                             }
                         }
                         chain.doFilter(request, response);
                     }
                 }, AnonymousAuthenticationFilter.class)
 
+                .sessionManagement(session -> session
+                        .sessionAuthenticationStrategy(
+                                sessionFixationWithRevocation(csrfTokens, revocationRegistry)))
                 .securityContext(securityContext ->
                         securityContext
                                 .securityContextRepository(
@@ -288,23 +414,20 @@ public class SecurityConfig {
                         ).permitAll()
 
                         .requestMatchers(
-                                HttpMethod.GET,
-                                "/api/auth/me", "/api/auth/csrf"
+                                getAndHead("/api/auth/me", "/api/auth/csrf")
                         ).permitAll()
 
                         .requestMatchers(
-                                HttpMethod.GET,
-                                "/api/health"
+                                getAndHead("/api/health")
                         ).permitAll()
 
                         .requestMatchers("/logout", "/api/auth/logout").denyAll()
 
                         .requestMatchers(
-                                HttpMethod.GET,
-                                "/api/specializations"
+                                getAndHead("/api/specializations")
                         ).permitAll()
 
-                        .requestMatchers(HttpMethod.GET, "/api/v2/discovery/**").permitAll()
+                        .requestMatchers(getAndHead("/api/v2/discovery/**")).permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v2/discovery/locations/resolve",
                                 "/api/v2/discovery/locations/nearby").permitAll()
 
@@ -316,19 +439,16 @@ public class SecurityConfig {
 
                         // Doctor application: admin-only review endpoints
                         .requestMatchers(
-                                HttpMethod.GET,
-                                "/api/doctor-applications/pending"
+                                getAndHead("/api/doctor-applications/pending")
                         ).hasRole("ADMIN")
 
                         // Doctor application: authenticated applicant routes (must be before /* wildcard)
                         .requestMatchers(
-                                HttpMethod.GET,
-                                "/api/doctor-applications/me"
+                                getAndHead("/api/doctor-applications/me")
                         ).authenticated()
 
                         .requestMatchers(
-                                HttpMethod.GET,
-                                "/api/doctor-applications/*"
+                                getAndHead("/api/doctor-applications/*")
                         ).hasRole("ADMIN")
 
                         .requestMatchers(
@@ -357,9 +477,14 @@ public class SecurityConfig {
                         ).hasRole("ADMIN")
 
                         .requestMatchers(
+                                getAndHead("/api/doctors/me")
+                        ).hasRole("DOCTOR")
+
+                        .requestMatchers(
                                 "/api/doctors/*/locations",
                                 "/api/doctors/*/locations/*",
-                                "/api/doctors/*/video-fee"
+                                "/api/doctors/*/video-fee",
+                                "/api/doctors/*/practice-district"
                         ).hasAnyRole("DOCTOR", "ADMIN")
 
                         .requestMatchers("/api/doctors/*/verification").hasAnyRole("DOCTOR", "ADMIN")
@@ -388,14 +513,13 @@ public class SecurityConfig {
                         ).hasRole("DOCTOR")
 
                         .requestMatchers(
-                                HttpMethod.GET,
-                                "/api/doctors/*/verification/documents/*"
+                                getAndHead("/api/doctors/*/verification/documents/*")
                         ).hasRole("ADMIN")
 
                         .requestMatchers(
-                                HttpMethod.GET,
-                                "/api/doctors/*/verification/documents",
-                                "/api/doctors/*/verification/documents/*/history"
+                                getAndHead(
+                                        "/api/doctors/*/verification/documents",
+                                        "/api/doctors/*/verification/documents/*/history")
                         ).hasAnyRole("DOCTOR", "ADMIN")
 
                         .requestMatchers(
@@ -419,6 +543,12 @@ public class SecurityConfig {
                         ).hasRole("ADMIN")
 
                         .requestMatchers(
+                                getAndHead(
+                                        "/api/doctor-availability",
+                                        "/api/doctor-availability/**")
+                        ).hasAnyRole("DOCTOR", "ADMIN")
+
+                        .requestMatchers(
                                 HttpMethod.POST,
                                 "/api/doctor-availability/**"
                         ).hasAnyRole("DOCTOR", "ADMIN")
@@ -426,6 +556,16 @@ public class SecurityConfig {
                         .requestMatchers(
                                 HttpMethod.PUT,
                                 "/api/doctor-availability/**"
+                        ).hasAnyRole("DOCTOR", "ADMIN")
+
+                        .requestMatchers(
+                                getAndHead(
+                                        "/api/appointment-slots/available",
+                                        "/api/appointment-slots/offers")
+                        ).authenticated()
+
+                        .requestMatchers(
+                                getAndHead("/api/appointment-slots/*")
                         ).hasAnyRole("DOCTOR", "ADMIN")
 
                         .requestMatchers(
@@ -450,11 +590,12 @@ public class SecurityConfig {
                                 "/api/appointments/**", "/api/v2/appointments"
                         ).hasRole("PATIENT")
 
-                        .requestMatchers(HttpMethod.GET, "/api/appointments/video-status",
-                                "/api/appointments/video-consultation/status")
+                        .requestMatchers(getAndHead(
+                                "/api/appointments/video-status",
+                                "/api/appointments/video-consultation/status"))
                         .hasAnyRole("DOCTOR", "PATIENT", "ADMIN")
 
-                        .requestMatchers(HttpMethod.GET, "/api/appointments/*/video-room")
+                        .requestMatchers(getAndHead("/api/appointments/*/video-room"))
                         .hasAnyRole("DOCTOR", "PATIENT")
 
                         .requestMatchers("/ws/**").authenticated()
@@ -518,6 +659,323 @@ public class SecurityConfig {
         @Override
         public Map<String, String[]> getParameterMap() {
             return Collections.emptyMap();
+        }
+    }
+
+    private static SessionAuthenticationStrategy sessionFixationWithRevocation(
+            CsrfTokenRepository csrfTokens,
+            HttpSessionRevocationRegistry revocationRegistry) {
+        SessionAuthenticationStrategy delegate = new CompositeSessionAuthenticationStrategy(List.of(
+                new ChangeSessionIdAuthenticationStrategy(),
+                new CsrfAuthenticationStrategy(csrfTokens)));
+        if (revocationRegistry == null) {
+            return delegate;
+        }
+        return (authentication, request, response) -> {
+            String expectedInitialId = request != null
+                    && request.getAttribute(ACTIVE_SESSION_ID_ATTR) instanceof String startedId
+                    && !startedId.isBlank()
+                    ? startedId : null;
+            HttpSession preSession = request != null ? request.getSession(false) : null;
+            if (preSession == null) {
+                String requestedId = request != null ? request.getRequestedSessionId() : null;
+                if (expectedInitialId != null
+                        || (requestedId != null && !requestedId.isBlank()
+                                && revocationRegistry.isSessionRevoked(requestedId))) {
+                    throw new SessionAuthenticationException("Session was invalidated or revoked prior to authentication completion");
+                }
+                delegate.onAuthentication(authentication, request, response);
+                return;
+            }
+            try {
+                String capturedPreId = preSession.getId();
+                if (expectedInitialId != null && !expectedInitialId.equals(capturedPreId)) {
+                    throw new SessionAuthenticationException("Session changed prior to authentication completion");
+                }
+                synchronized (WebUtils.getSessionMutex(preSession)) {
+                    HttpSession currentPre = request.getSession(false);
+                    if (currentPre == null
+                            || !capturedPreId.equals(currentPre.getId())
+                            || (expectedInitialId != null && !expectedInitialId.equals(currentPre.getId()))
+                            || revocationRegistry.isSessionRevoked(capturedPreId)) {
+                        throw new SessionAuthenticationException("Session was invalidated or revoked prior to authentication completion");
+                    }
+                    delegate.onAuthentication(authentication, request, response);
+                    HttpSession postSession = request.getSession(false);
+                    if (capturedPreId != null
+                            && (postSession == null || !capturedPreId.equals(postSession.getId()))) {
+                        revocationRegistry.markSessionRevoked(capturedPreId);
+                    }
+                }
+            } catch (IllegalStateException invalidated) {
+                throw new SessionAuthenticationException("Session was invalidated during authentication");
+            }
+        };
+    }
+
+    private static RequestMatcher[] getAndHead(String... patterns) {
+        var builder = PathPatternRequestMatcher.withDefaults();
+        RequestMatcher[] matchers = new RequestMatcher[patterns.length * 2];
+        for (int i = 0; i < patterns.length; i++) {
+            matchers[i * 2] = builder.matcher(HttpMethod.GET, patterns[i]);
+            matchers[i * 2 + 1] = builder.matcher(HttpMethod.HEAD, patterns[i]);
+        }
+        return matchers;
+    }
+
+    private static void synchronizeSessionWithDatabase(
+            HttpServletRequest request,
+            HttpServletResponse response,
+            Authentication authentication,
+            LocalAccount.Principal principal,
+            UserRepository userRepository,
+            SecurityContextRepository securityContextRepository,
+            String initialSessionId,
+            boolean hadStoredPrincipal,
+            HttpSessionRevocationRegistry revocationRegistry) {
+        LocalAccount account = principal.account();
+        if (!sessionRemainsOwnedBy(request, initialSessionId, account.id(), hadStoredPrincipal)) {
+            SecurityContextHolder.clearContext();
+            return;
+        }
+        User dbUser = userRepository.findById(account.id()).orElse(null);
+        if (dbUser == null || dbUser.getRole() == null || !emailsEqual(dbUser.getEmail(), account.email())) {
+            clearOwnedSession(request, initialSessionId, account.id(), hadStoredPrincipal, revocationRegistry);
+            return;
+        }
+        if (principal instanceof LocalAccount.PasswordPrincipal
+                && dbUser.getGoogleId() != null && !dbUser.getGoogleId().isBlank()
+                && (dbUser.getPassword() == null || dbUser.getPassword().isBlank())) {
+            clearOwnedSession(request, initialSessionId, account.id(), hadStoredPrincipal, revocationRegistry);
+            return;
+        }
+        if (!sessionRemainsOwnedBy(request, initialSessionId, account.id(), hadStoredPrincipal)) {
+            // Concurrent logout or account switch invalidated or replaced the session while loading DB state.
+            SecurityContextHolder.clearContext();
+            return;
+        }
+        String expectedAuthority = "ROLE_" + dbUser.getRole().name();
+        List<String> currentRoleAuthorities = authentication.getAuthorities().stream()
+                .map(GrantedAuthority::getAuthority)
+                .filter(authority -> authority != null && authority.startsWith("ROLE_"))
+                .toList();
+        if (currentRoleAuthorities.size() == 1 && expectedAuthority.equals(currentRoleAuthorities.getFirst())) {
+            return;
+        }
+        Authentication refreshed = refreshAuthenticationRole(authentication, account, dbUser.getRole());
+        if (refreshed == null) {
+            clearOwnedSession(request, initialSessionId, account.id(), hadStoredPrincipal, revocationRegistry);
+            return;
+        }
+        SecurityContext updated = SecurityContextHolder.createEmptyContext();
+        updated.setAuthentication(refreshed);
+        SecurityContextHolder.setContext(updated);
+        if (initialSessionId != null) {
+            HttpSession currentSession = request.getSession(false);
+            if (!isOwnedSession(currentSession, initialSessionId, account.id(), hadStoredPrincipal)) {
+                SecurityContextHolder.clearContext();
+                return;
+            }
+            try {
+                synchronized (WebUtils.getSessionMutex(currentSession)) {
+                    if (!isOwnedSession(request.getSession(false), initialSessionId, account.id(), hadStoredPrincipal)) {
+                        SecurityContextHolder.clearContext();
+                        return;
+                    }
+                    AtomicBoolean abortedSave = new AtomicBoolean(false);
+                    // Never allow a background DB role refresh to mint a new session or overwrite a switched account.
+                    HttpServletRequest nonCreatingRequest = new HttpServletRequestWrapper(request) {
+                        private HttpSession currentOwnedSession() {
+                            HttpSession session = super.getSession(false);
+                            if (!isOwnedSession(session, initialSessionId, account.id(), hadStoredPrincipal)) {
+                                abortedSave.set(true);
+                                return null;
+                            }
+                            return session;
+                        }
+
+                        @Override
+                        public HttpSession getSession(boolean create) {
+                            return currentOwnedSession();
+                        }
+
+                        @Override
+                        public HttpSession getSession() {
+                            return currentOwnedSession();
+                        }
+                    };
+                    securityContextRepository.saveContext(updated, nonCreatingRequest, response);
+                    if (abortedSave.get()
+                            || !sessionRemainsOwnedBy(request, initialSessionId, account.id(), hadStoredPrincipal)) {
+                        SecurityContextHolder.clearContext();
+                    }
+                }
+            } catch (IllegalStateException invalidatedDuringSave) {
+                SecurityContextHolder.clearContext();
+            }
+        }
+    }
+
+    public static void clearOwnedSession(
+            HttpServletRequest request,
+            String initialSessionId,
+            long expectedAccountId,
+            boolean requireStoredPrincipal) {
+        clearOwnedSession(request, initialSessionId, expectedAccountId, requireStoredPrincipal, null);
+    }
+
+    public static void clearOwnedSession(
+            HttpServletRequest request,
+            String initialSessionId,
+            long expectedAccountId,
+            boolean requireStoredPrincipal,
+            HttpSessionRevocationRegistry revocationRegistry) {
+        SecurityContextHolder.clearContext();
+        if (request == null) {
+            return;
+        }
+        if (initialSessionId == null) {
+            clearSession(request, revocationRegistry);
+            return;
+        }
+        HttpSession currentSession = request.getSession(false);
+        if (currentSession == null) {
+            return;
+        }
+        try {
+            synchronized (WebUtils.getSessionMutex(currentSession)) {
+                HttpSession session = request.getSession(false);
+                if (isOwnedSession(session, initialSessionId, expectedAccountId, requireStoredPrincipal)) {
+                    clearSessionInstance(session, revocationRegistry);
+                }
+            }
+        } catch (IllegalStateException ignored) {
+            // Concurrent invalidation already cleared the session.
+        }
+    }
+
+    public static boolean hasStoredLocalPrincipal(HttpSession session) {
+        if (session == null) {
+            return false;
+        }
+        try {
+            Object rawContext = session.getAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY);
+            return rawContext instanceof SecurityContext stored
+                    && stored.getAuthentication() != null
+                    && stored.getAuthentication().getPrincipal() instanceof LocalAccount.Principal;
+        } catch (IllegalStateException invalidated) {
+            return false;
+        }
+    }
+
+    private static boolean sessionRemainsOwnedBy(
+            HttpServletRequest request,
+            String initialSessionId,
+            long expectedAccountId,
+            boolean requireStoredPrincipal) {
+        if (initialSessionId == null) {
+            return true;
+        }
+        return isOwnedSession(request.getSession(false), initialSessionId, expectedAccountId, requireStoredPrincipal);
+    }
+
+    private static boolean isOwnedSession(
+            HttpSession currentSession,
+            String initialSessionId,
+            long expectedAccountId,
+            boolean requireStoredPrincipal) {
+        if (currentSession == null) {
+            return false;
+        }
+        try {
+            if (!initialSessionId.equals(currentSession.getId())) {
+                return false;
+            }
+            Object rawContext = currentSession.getAttribute(
+                    HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY);
+            if (rawContext instanceof SecurityContext stored
+                    && stored.getAuthentication() != null
+                    && stored.getAuthentication().getPrincipal() instanceof LocalAccount.Principal storedPrincipal) {
+                return storedPrincipal.account().id() == expectedAccountId;
+            }
+            return !requireStoredPrincipal;
+        } catch (IllegalStateException invalidated) {
+            return false;
+        }
+    }
+
+    private static Authentication refreshAuthenticationRole(
+            Authentication authentication,
+            LocalAccount account,
+            Role dbRole) {
+        if (authentication instanceof OAuth2AuthenticationToken oauth
+                && authentication.getPrincipal() instanceof LocalAccount.GooglePrincipal googlePrincipal) {
+            var refreshedPrincipal = new LocalAccount.GooglePrincipal(account, dbRole, googlePrincipal);
+            var refreshedToken = new OAuth2AuthenticationToken(
+                    refreshedPrincipal,
+                    refreshedPrincipal.getAuthorities(),
+                    oauth.getAuthorizedClientRegistrationId());
+            refreshedToken.setDetails(oauth.getDetails());
+            return refreshedToken;
+        }
+        if (authentication.getPrincipal() instanceof LocalAccount.PasswordPrincipal) {
+            var refreshedPrincipal = new LocalAccount.PasswordPrincipal(account, "", dbRole);
+            var refreshedToken = UsernamePasswordAuthenticationToken.authenticated(
+                    refreshedPrincipal, null, refreshedPrincipal.getAuthorities());
+            refreshedToken.setDetails(authentication.getDetails());
+            return refreshedToken;
+        }
+        return null;
+    }
+
+    private static boolean emailsEqual(String left, String right) {
+        if (left == null || right == null) {
+            return false;
+        }
+        return left.trim().toLowerCase(Locale.ROOT).equals(right.trim().toLowerCase(Locale.ROOT));
+    }
+
+    private static void clearSessionIfIdMatches(
+            HttpServletRequest request,
+            String expectedSessionId,
+            HttpSessionRevocationRegistry revocationRegistry) {
+        SecurityContextHolder.clearContext();
+        if (request == null || expectedSessionId == null) {
+            return;
+        }
+        HttpSession current = request.getSession(false);
+        if (current == null) {
+            return;
+        }
+        try {
+            synchronized (WebUtils.getSessionMutex(current)) {
+                HttpSession verified = request.getSession(false);
+                if (verified != null && expectedSessionId.equals(verified.getId())) {
+                    clearSessionInstance(verified, revocationRegistry);
+                }
+            }
+        } catch (IllegalStateException ignored) {
+            // Concurrent invalidation already cleared the session.
+        }
+    }
+
+    private static void clearSession(HttpServletRequest request, HttpSessionRevocationRegistry revocationRegistry) {
+        clearSessionInstance(request != null ? request.getSession(false) : null, revocationRegistry);
+    }
+
+    private static void clearSessionInstance(HttpSession session, HttpSessionRevocationRegistry revocationRegistry) {
+        SecurityContextHolder.clearContext();
+        if (session != null) {
+            String sessionId = null;
+            try {
+                sessionId = session.getId();
+                session.invalidate();
+            } catch (IllegalStateException ignored) {
+                // Concurrent invalidation already cleared the session.
+            }
+            if (revocationRegistry != null && sessionId != null) {
+                revocationRegistry.markSessionRevoked(sessionId);
+            }
         }
     }
 }

@@ -12,7 +12,7 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw 'Migrati
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
-if ($manifest.formatVersion -ne 1 -or @($manifest.migrations).Count -ne 9) { throw 'Manifest format or migration count is invalid' }
+if ($manifest.formatVersion -ne 1 -or @($manifest.migrations).Count -ne 10) { throw 'Manifest format or migration count is invalid' }
 if (-not $manifest.catalogDigest -or -not $manifest.releaseVerifier) { throw 'Manifest auxiliary resource references are missing' }
 
 $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $JarPath))

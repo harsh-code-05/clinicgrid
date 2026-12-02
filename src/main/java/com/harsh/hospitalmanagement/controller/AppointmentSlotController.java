@@ -38,7 +38,7 @@ public class AppointmentSlotController {
         List<AppointmentSlot> slots = appointmentSlotService.getAvailableSlots(doctorId, date);
 
         List<AppointmentSlotResponse> responses = slots.stream()
-                .map(this::toResponse)
+                .map(slot -> toResponse(slot, false))
                 .toList();
 
         return ResponseEntity.ok(responses);
@@ -52,7 +52,7 @@ public class AppointmentSlotController {
         List<AppointmentSlot> slots = appointmentSlotService.getAvailableSlots(doctorId, date);
 
         List<AppointmentSlotResponse> responses = slots.stream()
-                .map(this::toResponse)
+                .map(slot -> toResponse(slot, false))
                 .toList();
 
         return ResponseEntity.ok(responses);
@@ -60,11 +60,15 @@ public class AppointmentSlotController {
 
     @GetMapping("/{id}")
     public ResponseEntity<AppointmentSlotResponse> getSlotById(
-            @PathVariable Long id) {
+            @PathVariable Long id,
+            Authentication authentication) {
 
-        AppointmentSlot slot = appointmentSlotService.getSlotById(id);
+        boolean admin = authentication != null && authentication.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
+        AppointmentSlot slot = appointmentSlotService.getSlotByIdForManager(
+                id, LocalAccount.require(authentication), admin);
 
-        return ResponseEntity.ok(toResponse(slot));
+        return SensitiveResponseHeaders.apply(ResponseEntity.ok()).body(toResponse(slot, true));
     }
 
     @PatchMapping("/{id}/unblock")
@@ -80,10 +84,10 @@ public class AppointmentSlotController {
 
         AppointmentSlot slot = appointmentSlotService.unblockSlot(id, LocalAccount.require(authentication));
         return SensitiveResponseHeaders.apply(ResponseEntity.ok())
-                .body(toResponse(slot));
+                .body(toResponse(slot, true));
     }
 
-    private AppointmentSlotResponse toResponse(AppointmentSlot slot) {
+    private AppointmentSlotResponse toResponse(AppointmentSlot slot, boolean includeAccountEmail) {
 
         Doctor doctor = slot.getDoctor();
         User user = doctor.getUser();
@@ -91,7 +95,9 @@ public class AppointmentSlotController {
 
         UserResponse userResponse = new UserResponse();
         userResponse.setId(user.getId());
-        userResponse.setEmail(user.getEmail());
+        if (includeAccountEmail) {
+            userResponse.setEmail(user.getEmail());
+        }
         userResponse.setRole(user.getRole());
 
         SpecializationResponse specializationResponse =
@@ -138,9 +144,9 @@ public class AppointmentSlotController {
 
         List<AppointmentSlotResponse> responses =
                 slots.stream()
-                        .map(this::toResponse)
+                        .map(slot -> toResponse(slot, true))
                         .toList();
 
-        return ResponseEntity.ok(responses);
+        return SensitiveResponseHeaders.apply(ResponseEntity.ok()).body(responses);
     }
 }

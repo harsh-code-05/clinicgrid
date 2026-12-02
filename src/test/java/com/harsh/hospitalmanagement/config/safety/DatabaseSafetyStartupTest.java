@@ -10,10 +10,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class DatabaseSafetyStartupTest {
 
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final DatabaseSafetyValidatorTest.CleanProcessEnvExtension ISOLATED_ENV_GUARD =
+            new DatabaseSafetyValidatorTest.CleanProcessEnvExtension();
+
     private void runWithArgs(String... args) {
-        new SpringApplicationBuilder(HospitalManagementSystemApplication.class)
-                .web(WebApplicationType.NONE)
-                .run(args);
+        DatabaseSafetyValidator.runWithEnvironmentForTest(
+                java.util.Map.of(),
+                () -> new SpringApplicationBuilder(HospitalManagementSystemApplication.class)
+                        .web(WebApplicationType.NONE)
+                        .run(args));
     }
 
     @Test
@@ -104,5 +110,32 @@ class DatabaseSafetyStartupTest {
         ))
                 .hasRootCauseInstanceOf(DatabaseSafetyException.class)
                 .hasMessageContaining("hospital_management");
+    }
+
+    @Test
+    @DisplayName("Default startup strictly rejects isolated port 5434 when isolated mode is not active")
+    void startupRejectsPort5434InDefaultMode() {
+        assertThatThrownBy(() -> runWithArgs(
+                "--spring.datasource.url=jdbc:postgresql://127.0.0.1:5434/hms_dev_test_0123456789abcdef0123456789abcdef",
+                "--spring.jpa.hibernate.ddl-auto=validate"
+        ))
+                .isInstanceOf(DatabaseSafetyException.class)
+                .hasMessageContaining("5433");
+    }
+
+    @Test
+    @DisplayName("Production startup rejects loopback isolated PostgreSQL URL")
+    void productionStartupRejectsLoopbackIsolatedUrl() {
+        assertThatThrownBy(() -> runWithArgs(
+                "--spring.profiles.active=prod",
+                "--hms.release-attestation.required=false",
+                "--spring.datasource.url=jdbc:postgresql://127.0.0.1:55434/hms_dev_test_0123456789abcdef0123456789abcdef",
+                "--spring.datasource.username=hms_app_prod",
+                "--DB_PASSWORD=synthetic-fixture",
+                "--FRONTEND_URL=https://clinicgrid.tech/",
+                "--spring.jpa.hibernate.ddl-auto=validate"
+        ))
+                .isInstanceOf(DatabaseSafetyException.class)
+                .hasMessageContaining("CRITICAL PRODUCTION SAFETY VIOLATION");
     }
 }

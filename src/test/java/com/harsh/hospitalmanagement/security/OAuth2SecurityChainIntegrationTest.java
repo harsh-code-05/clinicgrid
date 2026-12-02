@@ -5,7 +5,9 @@ import com.harsh.hospitalmanagement.config.SecurityConfig;
 import com.harsh.hospitalmanagement.config.SensitiveResponseHeaders;
 import com.harsh.hospitalmanagement.controller.AuthController;
 import com.harsh.hospitalmanagement.dto.AuthMeResponse;
+import com.harsh.hospitalmanagement.entity.User;
 import com.harsh.hospitalmanagement.enums.Role;
+import com.harsh.hospitalmanagement.repository.UserRepository;
 import com.harsh.hospitalmanagement.service.CustomOidcUserService;
 import jakarta.servlet.Filter;
 import jakarta.servlet.FilterChain;
@@ -32,12 +34,15 @@ import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockHttpSession;
 import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.config.annotation.authentication.builders.AuthenticationManagerBuilder;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.oauth2.client.CommonOAuth2Provider;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.core.context.SecurityContextImpl;
 import org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken;
 import org.springframework.security.oauth2.client.authentication.OAuth2LoginAuthenticationToken;
 import org.springframework.security.oauth2.client.registration.ClientRegistration;
@@ -69,7 +74,12 @@ import java.time.Instant;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -642,5 +652,628 @@ class OAuth2SecurityChainIntegrationTest {
             }
         }
         assertThat(activeCount).isLessThanOrEqualTo(StateBoundAuthorizationRequestRepository.MAX_PENDING_ENTRIES_PER_SESSION);
+    }
+
+    @Test
+    @DisplayName("Database role sync refreshes PasswordPrincipal session authorities and blocks stale admin access")
+    void passwordPrincipalSessionSyncsDatabaseRoleChangesAndUpdatesContext() throws Exception {
+        UserRepository userRepository = mock(UserRepository.class);
+        FilterChainProxy dbBackedChain = buildChainWithUserRepository(userRepository);
+        var contextRepository = new HttpSessionSecurityContextRepository();
+
+        LocalAccount account = new LocalAccount(501L, "sync.pw@clinicgrid.tech");
+        var initialPrincipal = new LocalAccount.PasswordPrincipal(account, "", Role.ADMIN);
+        var initialAuth = UsernamePasswordAuthenticationToken.authenticated(
+                initialPrincipal, null, initialPrincipal.getAuthorities());
+        MockHttpSession session = new MockHttpSession();
+        session.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                new SecurityContextImpl(initialAuth));
+
+        User demotedUser = new User();
+        demotedUser.setId(501L);
+        demotedUser.setEmail("SYNC.PW@clinicgrid.tech");
+        demotedUser.setPassword("$2a$10$hash");
+        demotedUser.setRole(Role.PATIENT);
+        when(userRepository.findById(501L)).thenReturn(Optional.of(demotedUser));
+
+        MockHttpServletRequest adminReq = new MockHttpServletRequest("GET", "/api/admin/bills");
+        adminReq.setSession(session);
+        MockHttpServletResponse adminRes = new MockHttpServletResponse();
+        AtomicBoolean handlerCalled = new AtomicBoolean(false);
+
+        dbBackedChain.doFilter(adminReq, adminRes, (req, res) -> handlerCalled.set(true));
+
+        assertThat(handlerCalled.get()).isFalse();
+        assertThat(adminRes.getStatus()).isEqualTo(403);
+        SecurityContext persisted = (SecurityContext) session.getAttribute(
+                HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY);
+        assertThat(persisted.getAuthentication().getAuthorities())
+                .extracting(org.springframework.security.core.GrantedAuthority::getAuthority)
+                .containsExactly("ROLE_PATIENT");
+        assertThat(contextRepository).isNotNull();
+    }
+
+    @Test
+    @DisplayName("Database role sync refreshes GooglePrincipal session authorities for promoted and demoted accounts")
+    void googlePrincipalSessionSyncsDatabaseRoleChangesAndUpdatesContext() throws Exception {
+        UserRepository userRepository = mock(UserRepository.class);
+        FilterChainProxy dbBackedChain = buildChainWithUserRepository(userRepository);
+
+        LocalAccount account = new LocalAccount(502L, "sync.oidc@clinicgrid.tech");
+        LocalAccount.GooglePrincipal oidcPrincipal = createOidcPrincipal(Role.PATIENT, 502L, "sync.oidc@clinicgrid.tech");
+        OAuth2AuthenticationToken initialOAuth = new OAuth2AuthenticationToken(
+                oidcPrincipal, oidcPrincipal.getAuthorities(), "google");
+        MockHttpSession session = new MockHttpSession();
+        session.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                new SecurityContextImpl(initialOAuth));
+
+        User promotedUser = new User();
+        promotedUser.setId(502L);
+        promotedUser.setEmail("sync.oidc@clinicgrid.tech");
+        promotedUser.setRole(Role.DOCTOR);
+        when(userRepository.findById(502L)).thenReturn(Optional.of(promotedUser));
+
+        MockHttpServletRequest meReq = new MockHttpServletRequest("GET", "/api/auth/me");
+        meReq.setSession(session);
+        MockHttpServletResponse meRes = new MockHttpServletResponse();
+        AtomicReference<List<String>> seenAuthorities = new AtomicReference<>();
+
+        dbBackedChain.doFilter(meReq, meRes, (req, res) ->
+                seenAuthorities.set(SecurityContextHolder.getContext().getAuthentication().getAuthorities().stream()
+                        .map(org.springframework.security.core.GrantedAuthority::getAuthority)
+                        .toList()));
+
+        assertThat(seenAuthorities.get()).containsExactly("ROLE_DOCTOR");
+        SecurityContext persisted = (SecurityContext) session.getAttribute(
+                HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY);
+        assertThat(persisted.getAuthentication()).isInstanceOf(OAuth2AuthenticationToken.class);
+        assertThat(persisted.getAuthentication().getAuthorities())
+                .extracting(org.springframework.security.core.GrantedAuthority::getAuthority)
+                .containsExactly("ROLE_DOCTOR");
+    }
+
+    @Test
+    @DisplayName("Missing DB user or mismatched email invalidates stale session")
+    void missingOrMismatchedDatabaseUserInvalidatesSessionAcrossFilterChain() throws Exception {
+        UserRepository userRepository = mock(UserRepository.class);
+        FilterChainProxy dbBackedChain = buildChainWithUserRepository(userRepository);
+
+        LocalAccount account = new LocalAccount(503L, "gone@clinicgrid.tech");
+        var principal = new LocalAccount.PasswordPrincipal(account, "", Role.ADMIN);
+        MockHttpSession missingSession = new MockHttpSession();
+        missingSession.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                new SecurityContextImpl(UsernamePasswordAuthenticationToken.authenticated(
+                        principal, null, principal.getAuthorities())));
+
+        when(userRepository.findById(503L)).thenReturn(Optional.empty());
+        MockHttpServletResponse missingRes = new MockHttpServletResponse();
+        MockHttpServletRequest missingReq = new MockHttpServletRequest("GET", "/api/admin/bills");
+        missingReq.setSession(missingSession);
+        dbBackedChain.doFilter(missingReq, missingRes, (req, res) -> {
+            throw new AssertionError("Filter chain must reject invalidated missing user before controller");
+        });
+        assertThat(missingSession.isInvalid()).isTrue();
+        assertThat(missingRes.getStatus()).isEqualTo(401);
+
+        User renamedUser = new User();
+        renamedUser.setId(504L);
+        renamedUser.setEmail("different@clinicgrid.tech");
+        renamedUser.setRole(Role.PATIENT);
+        when(userRepository.findById(504L)).thenReturn(Optional.of(renamedUser));
+        LocalAccount mismatchedAccount = new LocalAccount(504L, "original@clinicgrid.tech");
+        var mismatchedPrincipal = new LocalAccount.PasswordPrincipal(mismatchedAccount, "", Role.PATIENT);
+        MockHttpSession mismatchSession = new MockHttpSession();
+        mismatchSession.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                new SecurityContextImpl(UsernamePasswordAuthenticationToken.authenticated(
+                        mismatchedPrincipal, null, mismatchedPrincipal.getAuthorities())));
+
+        var authMe = new AuthController(null, null, null, null, null);
+        var authMeResponse = new AtomicReference<ResponseEntity<?>>();
+        MockHttpServletResponse mismatchRes = new MockHttpServletResponse();
+        MockHttpServletRequest mismatchReq = new MockHttpServletRequest("GET", "/api/auth/me");
+        mismatchReq.setSession(mismatchSession);
+        dbBackedChain.doFilter(mismatchReq, mismatchRes, (req, res) ->
+                authMeResponse.set(authMe.getCurrentUser(SecurityContextHolder.getContext().getAuthentication())));
+        assertThat(mismatchSession.isInvalid()).isTrue();
+        assertThat(authMeResponse.get().getStatusCode().value()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("Concurrent logout while DB role refresh is in flight never recreates a session or retains auth")
+    void concurrentLogoutDuringRoleRefreshNeverRecreatesSessionOrKeepsAuth() throws Exception {
+        UserRepository userRepository = mock(UserRepository.class);
+        FilterChainProxy dbBackedChain = buildChainWithUserRepository(userRepository);
+        var csrfRepo = new HttpSessionCsrfTokenRepository();
+
+        LocalAccount account = new LocalAccount(505L, "race.logout@clinicgrid.tech");
+        var initialPrincipal = new LocalAccount.PasswordPrincipal(account, "", Role.PATIENT);
+        var initialAuth = UsernamePasswordAuthenticationToken.authenticated(
+                initialPrincipal, null, initialPrincipal.getAuthorities());
+        MockHttpSession session = new MockHttpSession();
+        session.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                new SecurityContextImpl(initialAuth));
+        var csrfToken = csrfRepo.generateToken(new MockHttpServletRequest());
+        MockHttpServletRequest csrfInitReq = new MockHttpServletRequest();
+        csrfInitReq.setSession(session);
+        csrfRepo.saveToken(csrfToken, csrfInitReq, new MockHttpServletResponse());
+
+        User promotedUser = new User();
+        promotedUser.setId(505L);
+        promotedUser.setEmail("race.logout@clinicgrid.tech");
+        promotedUser.setPassword("$2a$10$hash");
+        promotedUser.setRole(Role.DOCTOR);
+
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            // Obtain the masked CSRF header token produced by the real SecurityConfig CSRF handler.
+            User initialUser = new User();
+            initialUser.setId(505L);
+            initialUser.setEmail("race.logout@clinicgrid.tech");
+            initialUser.setPassword("$2a$10$hash");
+            initialUser.setRole(Role.PATIENT);
+            when(userRepository.findById(505L)).thenReturn(Optional.of(initialUser));
+            var maskedCsrfToken = new AtomicReference<String>();
+            MockHttpServletRequest csrfFetchReq = new MockHttpServletRequest("GET", "/api/auth/me");
+            csrfFetchReq.setSession(session);
+            dbBackedChain.doFilter(csrfFetchReq, new MockHttpServletResponse(), (req, res) -> {
+                var tokenAttr = (org.springframework.security.web.csrf.CsrfToken) req.getAttribute(
+                        org.springframework.security.web.csrf.CsrfToken.class.getName());
+                if (tokenAttr != null) {
+                    maskedCsrfToken.set(tokenAttr.getToken());
+                }
+            });
+            assertThat(maskedCsrfToken.get()).isNotBlank();
+
+            CountDownLatch enteredDbSync = new CountDownLatch(1);
+            CountDownLatch allowDbSyncFinish = new CountDownLatch(1);
+            when(userRepository.findById(505L)).thenAnswer(invocation -> {
+                enteredDbSync.countDown();
+                assertThat(allowDbSyncFinish.await(5, TimeUnit.SECONDS)).isTrue();
+                return Optional.of(promotedUser);
+            });
+
+            MockHttpServletRequest inFlightReq = new MockHttpServletRequest("GET", "/api/doctors/me");
+            inFlightReq.setSession(session);
+            MockHttpServletResponse inFlightRes = new MockHttpServletResponse();
+            AtomicBoolean handlerCalled = new AtomicBoolean(false);
+
+            var future = executor.submit(() -> {
+                dbBackedChain.doFilter(inFlightReq, inFlightRes, (req, res) -> handlerCalled.set(true));
+                return null;
+            });
+
+            try {
+                assertThat(enteredDbSync.await(5, TimeUnit.SECONDS)).isTrue();
+
+                MockHttpServletRequest logoutReq = new MockHttpServletRequest("POST", "/api/auth/logout");
+                logoutReq.setSession(session);
+                logoutReq.addHeader(csrfToken.getHeaderName(), maskedCsrfToken.get());
+                MockHttpServletResponse logoutRes = new MockHttpServletResponse();
+                dbBackedChain.doFilter(logoutReq, logoutRes, (req, res) -> {});
+                assertThat(logoutRes.getStatus()).isEqualTo(204);
+                assertThat(session.isInvalid()).isTrue();
+            } finally {
+                allowDbSyncFinish.countDown();
+            }
+            future.get(5, TimeUnit.SECONDS);
+
+            assertThat(handlerCalled.get()).isFalse();
+            assertThat(inFlightRes.getStatus()).isEqualTo(401);
+            assertThat(inFlightReq.getSession(false)).isNull();
+            assertThat(inFlightRes.getHeaders("Set-Cookie")).isEmpty();
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("Concurrent account switch in the same session prevents stale role refresh from overwriting the new user")
+    void concurrentAccountSwitchDuringRoleRefreshNeverOverwritesNewAccountSession() throws Exception {
+        UserRepository userRepository = mock(UserRepository.class);
+        FilterChainProxy dbBackedChain = buildChainWithUserRepository(userRepository);
+
+        LocalAccount userA = new LocalAccount(505L, "user.a@clinicgrid.tech");
+        var principalA = new LocalAccount.PasswordPrincipal(userA, "", Role.PATIENT);
+        var authA = UsernamePasswordAuthenticationToken.authenticated(principalA, null, principalA.getAuthorities());
+
+        LocalAccount userB = new LocalAccount(506L, "user.b@clinicgrid.tech");
+        var principalB = new LocalAccount.PasswordPrincipal(userB, "", Role.PATIENT);
+        var authB = UsernamePasswordAuthenticationToken.authenticated(principalB, null, principalB.getAuthorities());
+
+        MockHttpSession sharedSession = new MockHttpSession();
+        sharedSession.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                new SecurityContextImpl(authA));
+
+        User promotedA = new User();
+        promotedA.setId(505L);
+        promotedA.setEmail("user.a@clinicgrid.tech");
+        promotedA.setPassword("$2a$10$hash");
+        promotedA.setRole(Role.DOCTOR);
+
+        CountDownLatch enteredDbSync = new CountDownLatch(1);
+        CountDownLatch allowDbSyncFinish = new CountDownLatch(1);
+        when(userRepository.findById(505L)).thenAnswer(invocation -> {
+            enteredDbSync.countDown();
+            assertThat(allowDbSyncFinish.await(5, TimeUnit.SECONDS)).isTrue();
+            return Optional.of(promotedA);
+        });
+
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            MockHttpServletRequest reqA = new MockHttpServletRequest("GET", "/api/doctors/me");
+            reqA.setSession(sharedSession);
+            MockHttpServletResponse resA = new MockHttpServletResponse();
+            AtomicBoolean handlerCalled = new AtomicBoolean(false);
+
+            var future = executor.submit(() -> {
+                dbBackedChain.doFilter(reqA, resA, (req, res) -> handlerCalled.set(true));
+                return null;
+            });
+
+            try {
+                assertThat(enteredDbSync.await(5, TimeUnit.SECONDS)).isTrue();
+                // Simulate concurrent login in Tab 2 replacing session ID & principal with User B
+                sharedSession.changeSessionId();
+                sharedSession.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                        new SecurityContextImpl(authB));
+            } finally {
+                allowDbSyncFinish.countDown();
+            }
+            future.get(5, TimeUnit.SECONDS);
+
+            assertThat(handlerCalled.get()).isFalse();
+            assertThat(resA.getStatus()).isEqualTo(401);
+            var stored = (org.springframework.security.core.context.SecurityContext)
+                    sharedSession.getAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY);
+            assertThat(stored.getAuthentication().getPrincipal()).isEqualTo(principalB);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("Concurrent session invalidation between getSession and getSessionMutex returns cleanly without 500")
+    void concurrentInvalidationBeforeMutexLookupReturnsSafelyWithoutServerError() throws Exception {
+        LocalAccount account = new LocalAccount(606L, "mutex.race@clinicgrid.tech");
+        var principal = new LocalAccount.PasswordPrincipal(account, "", Role.DOCTOR);
+        var auth = UsernamePasswordAuthenticationToken.authenticated(
+                principal, null, principal.getAuthorities());
+        MockHttpSession session = new MockHttpSession();
+        String sessionId = session.getId();
+        session.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                new SecurityContextImpl(auth));
+        session.invalidate();
+
+        MockHttpServletRequest baseRequest = new MockHttpServletRequest("GET", "/api/doctors/me");
+        HttpServletRequest invalidatedAfterLookup = new jakarta.servlet.http.HttpServletRequestWrapper(baseRequest) {
+            @Override
+            public HttpSession getSession(boolean create) {
+                return create ? super.getSession(true) : session;
+            }
+
+            @Override
+            public HttpSession getSession() {
+                return session;
+            }
+        };
+        SecurityContextHolder.getContext().setAuthentication(auth);
+
+        SecurityConfig.clearOwnedSession(invalidatedAfterLookup, sessionId, 606L, true);
+        assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
+
+        // Also verify DB-sync filter handles concurrent invalidation right at WebUtils.getSessionMutex without 500
+        AtomicBoolean simulateRaceOnMutexLookup = new AtomicBoolean(false);
+        MockHttpSession liveSession = new MockHttpSession() {
+            @Override
+            public Object getAttribute(String name) {
+                if (org.springframework.web.util.WebUtils.SESSION_MUTEX_ATTRIBUTE.equals(name)
+                        && simulateRaceOnMutexLookup.compareAndSet(true, false)) {
+                    invalidate();
+                }
+                return super.getAttribute(name);
+            }
+        };
+        liveSession.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                new SecurityContextImpl(auth));
+        MockHttpServletRequest raceRequest = new MockHttpServletRequest("GET", "/api/doctors/me");
+        raceRequest.setSession(liveSession);
+
+        UserRepository userRepository = mock(UserRepository.class);
+        when(userRepository.findById(606L)).thenAnswer(inv -> {
+            simulateRaceOnMutexLookup.set(true);
+            return Optional.empty();
+        });
+        FilterChainProxy dbBackedChain = buildChainWithUserRepository(userRepository);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        AtomicBoolean handlerCalled = new AtomicBoolean(false);
+        try {
+            dbBackedChain.doFilter(raceRequest, response, (req, res) -> handlerCalled.set(true));
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+        assertThat(handlerCalled.get()).isFalse();
+        assertThat(response.getStatus()).isEqualTo(401);
+
+        // Also cover role-changed sync path (SecurityConfig.saveContext / WebUtils.getSessionMutex)
+        AtomicBoolean roleSyncRace = new AtomicBoolean(false);
+        MockHttpSession roleSyncSession = new MockHttpSession() {
+            @Override
+            public Object getAttribute(String name) {
+                if (org.springframework.web.util.WebUtils.SESSION_MUTEX_ATTRIBUTE.equals(name)
+                        && roleSyncRace.compareAndSet(true, false)) {
+                    invalidate();
+                }
+                return super.getAttribute(name);
+            }
+        };
+        var patientAuth = UsernamePasswordAuthenticationToken.authenticated(
+                new LocalAccount.PasswordPrincipal(account, "", Role.PATIENT),
+                null,
+                List.of(new SimpleGrantedAuthority("ROLE_PATIENT")));
+        roleSyncSession.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                new SecurityContextImpl(patientAuth));
+        MockHttpServletRequest roleSyncReq = new MockHttpServletRequest("GET", "/api/doctors/me");
+        roleSyncReq.setSession(roleSyncSession);
+        User updatedRoleUser = new User();
+        updatedRoleUser.setId(606L);
+        updatedRoleUser.setEmail("mutex.race@clinicgrid.tech");
+        updatedRoleUser.setPassword("$2a$10$hash");
+        updatedRoleUser.setRole(Role.DOCTOR);
+        when(userRepository.findById(606L)).thenAnswer(inv -> {
+            roleSyncRace.set(true);
+            return Optional.of(updatedRoleUser);
+        });
+        MockHttpServletResponse roleSyncRes = new MockHttpServletResponse();
+        AtomicBoolean roleSyncHandlerCalled = new AtomicBoolean(false);
+        try {
+            dbBackedChain.doFilter(roleSyncReq, roleSyncRes, (req, res) -> roleSyncHandlerCalled.set(true));
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+        assertThat(roleSyncHandlerCalled.get()).isFalse();
+        assertThat(roleSyncRes.getStatus()).isEqualTo(401);
+    }
+
+    private FilterChainProxy buildChainWithUserRepository(UserRepository userRepository) throws Exception {
+        return buildChainWithUserRepository(userRepository, null);
+    }
+
+    private FilterChainProxy buildChainWithUserRepository(
+            UserRepository userRepository,
+            com.harsh.hospitalmanagement.websocket.HttpSessionRevocationRegistry revocationRegistry) throws Exception {
+        SecurityConfig securityConfig = new SecurityConfig();
+        ClientRegistration google = CommonOAuth2Provider.GOOGLE.getBuilder("google")
+                .clientId("test-client-id-12345.apps.googleusercontent.com")
+                .clientSecret("test-client-secret-xyz")
+                .build();
+        @SuppressWarnings("unchecked")
+        ObjectProvider<ClientRegistrationRepository> clientProvider = mock(ObjectProvider.class);
+        when(clientProvider.getIfAvailable()).thenReturn(new InMemoryClientRegistrationRepository(google));
+        @SuppressWarnings("unchecked")
+        ObjectProvider<UserRepository> userRepoProvider = mock(ObjectProvider.class);
+        org.mockito.Mockito.lenient().when(userRepoProvider.getIfAvailable()).thenReturn(userRepository);
+        @SuppressWarnings("unchecked")
+        ObjectProvider<com.harsh.hospitalmanagement.websocket.HttpSessionRevocationRegistry> revocationProvider =
+                mock(ObjectProvider.class);
+        when(revocationProvider.getIfAvailable()).thenReturn(revocationRegistry);
+
+        AuthenticationManagerBuilder authBuilder = mock(AuthenticationManagerBuilder.class);
+        AuthenticationManager localAuthManager = mock(AuthenticationManager.class);
+        when(authBuilder.build()).thenReturn(localAuthManager);
+
+        StaticApplicationContext context = new StaticApplicationContext();
+        context.registerBean(PathPatternRequestMatcher.Builder.class, PathPatternRequestMatcher::withDefaults);
+        context.refresh();
+
+        Map<Class<?>, Object> sharedObjects = new java.util.HashMap<>();
+        sharedObjects.put(AuthenticationManagerBuilder.class, authBuilder);
+        sharedObjects.put(AuthenticationManager.class, localAuthManager);
+        sharedObjects.put(ApplicationContext.class, context);
+        sharedObjects.put(PathPatternRequestMatcher.Builder.class, PathPatternRequestMatcher.withDefaults());
+
+        org.springframework.security.config.ObjectPostProcessor<Object> postProcessor =
+                new org.springframework.security.config.ObjectPostProcessor<>() {
+                    @Override
+                    public <O> O postProcess(O object) {
+                        return object;
+                    }
+                };
+        HttpSecurity http = new HttpSecurity(postProcessor, authBuilder, sharedObjects);
+        CorsConfigurationSource corsSource = securityConfig.corsConfigurationSource(FRONTEND_URL, "", true);
+
+        SecurityFilterChain chain = securityConfig.securityFilterChain(
+                http,
+                securityConfig.securityContextRepository(),
+                new HttpSessionCsrfTokenRepository(),
+                customOidcUserService,
+                corsSource,
+                clientProvider,
+                userRepoProvider,
+                revocationProvider,
+                FRONTEND_URL
+        );
+        return new FilterChainProxy(chain);
+    }
+
+    @Test
+    @DisplayName("HEAD requests on role-restricted GET endpoints enforce the exact same authorization rules")
+    void headRequestsMatchGetAuthorizationParityAcrossRestrictedRoutes() throws Exception {
+        UserRepository userRepository = mock(UserRepository.class);
+        FilterChainProxy chain = buildChainWithUserRepository(userRepository);
+
+        LocalAccount patientAccount = new LocalAccount(707L, "patient.head@clinicgrid.tech");
+        var patientPrincipal = new LocalAccount.PasswordPrincipal(patientAccount, "", Role.PATIENT);
+        var patientAuth = UsernamePasswordAuthenticationToken.authenticated(
+                patientPrincipal, null, patientPrincipal.getAuthorities());
+        User patientUser = new User();
+        patientUser.setId(707L);
+        patientUser.setEmail("patient.head@clinicgrid.tech");
+        patientUser.setPassword("$2a$10$hash");
+        patientUser.setRole(Role.PATIENT);
+        when(userRepository.findById(707L)).thenReturn(Optional.of(patientUser));
+
+        for (String path : List.of(
+                "/api/doctors/me",
+                "/api/doctors/1/locations",
+                "/api/doctors/1/verification",
+                "/api/doctors/1/verification/documents/1",
+                "/api/doctors/1/verification/documents",
+                "/api/doctor-applications/pending",
+                "/api/doctor-applications/1",
+                "/api/admin/audit-logs",
+                "/api/doctor-availability",
+                "/api/appointment-slots/1")) {
+            MockHttpSession patientSession = new MockHttpSession();
+            patientSession.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                    new SecurityContextImpl(patientAuth));
+
+            MockHttpServletRequest anonReq = new MockHttpServletRequest("HEAD", path);
+            MockHttpServletResponse anonRes = new MockHttpServletResponse();
+            AtomicBoolean called = new AtomicBoolean(false);
+            try {
+                chain.doFilter(anonReq, anonRes, (req, res) -> called.set(true));
+            } finally {
+                SecurityContextHolder.clearContext();
+            }
+            assertThat(called.get()).isFalse();
+            assertThat(anonRes.getStatus()).as("Anonymous HEAD " + path).isEqualTo(401);
+
+            MockHttpServletRequest patReq = new MockHttpServletRequest("HEAD", path);
+            patReq.setSession(patientSession);
+            MockHttpServletResponse patRes = new MockHttpServletResponse();
+            called.set(false);
+            try {
+                chain.doFilter(patReq, patRes, (req, res) -> called.set(true));
+            } finally {
+                SecurityContextHolder.clearContext();
+            }
+            assertThat(called.get()).isFalse();
+            assertThat(patRes.getStatus()).as("Patient HEAD " + path).isEqualTo(403);
+        }
+    }
+
+    @Test
+    @DisplayName("Revoking password invalidates other PasswordPrincipal sessions while keeping GooglePrincipal active")
+    void revokingPasswordInvalidatesExistingPasswordSessionsWhileKeepingGoogleSession() throws Exception {
+        UserRepository userRepository = mock(UserRepository.class);
+        var revocationRegistry = new com.harsh.hospitalmanagement.websocket.HttpSessionRevocationRegistry();
+        FilterChainProxy chain = buildChainWithUserRepository(userRepository, revocationRegistry);
+
+        LocalAccount account = new LocalAccount(808L, "linked.user@clinicgrid.tech");
+        var passwordPrincipal = new LocalAccount.PasswordPrincipal(account, "", Role.PATIENT);
+        var passwordAuth = UsernamePasswordAuthenticationToken.authenticated(
+                passwordPrincipal, null, passwordPrincipal.getAuthorities());
+        MockHttpSession passwordSession = new MockHttpSession();
+        String pwSessionId = passwordSession.getId();
+        passwordSession.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                new SecurityContextImpl(passwordAuth));
+
+        LocalAccount.GooglePrincipal googlePrincipal = createOidcPrincipal(Role.PATIENT, 808L, "linked.user@clinicgrid.tech");
+        OAuth2AuthenticationToken googleAuth = new OAuth2AuthenticationToken(
+                googlePrincipal, googlePrincipal.getAuthorities(), "google");
+        MockHttpSession googleSession = new MockHttpSession();
+        googleSession.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                new SecurityContextImpl(googleAuth));
+
+        User revokedPasswordUser = new User();
+        revokedPasswordUser.setId(808L);
+        revokedPasswordUser.setEmail("linked.user@clinicgrid.tech");
+        revokedPasswordUser.setGoogleId("google-sub-808");
+        revokedPasswordUser.setPassword(null);
+        revokedPasswordUser.setRole(Role.PATIENT);
+        when(userRepository.findById(808L)).thenReturn(Optional.of(revokedPasswordUser));
+
+        MockHttpServletRequest pwReq = new MockHttpServletRequest("GET", "/api/appointments");
+        pwReq.setSession(passwordSession);
+        MockHttpServletResponse pwRes = new MockHttpServletResponse();
+        AtomicBoolean pwCalled = new AtomicBoolean(false);
+        try {
+            chain.doFilter(pwReq, pwRes, (req, res) -> pwCalled.set(true));
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+        assertThat(pwCalled.get()).isFalse();
+        assertThat(pwRes.getStatus()).isEqualTo(401);
+        assertThat(passwordSession.isInvalid()).isTrue();
+        assertThat(revocationRegistry.isSessionRevoked(pwSessionId)).isTrue();
+
+        MockHttpServletRequest googleReq = new MockHttpServletRequest("GET", "/api/appointments");
+        googleReq.setSession(googleSession);
+        MockHttpServletResponse googleRes = new MockHttpServletResponse();
+        AtomicBoolean googleCalled = new AtomicBoolean(false);
+        try {
+            chain.doFilter(googleReq, googleRes, (req, res) -> googleCalled.set(true));
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+        assertThat(googleCalled.get()).isTrue();
+        assertThat(googleRes.getStatus()).isEqualTo(200);
+        assertThat(googleSession.isInvalid()).isFalse();
+    }
+
+    @Test
+    @DisplayName("OAuth2 session fixation aborts when pre-session disappears or was revoked during logout")
+    void sessionFixationRejectsInvalidatedOrRevokedPreSessionWhenSessionDisappears() throws Exception {
+        UserRepository userRepository = mock(UserRepository.class);
+        var revocationRegistry = new com.harsh.hospitalmanagement.websocket.HttpSessionRevocationRegistry();
+        FilterChainProxy chain = buildChainWithUserRepository(userRepository, revocationRegistry);
+
+        OAuth2LoginAuthenticationFilter loginFilter = chain.getFilters("/login/oauth2/code/google").stream()
+                .filter(f -> f instanceof OAuth2LoginAuthenticationFilter)
+                .map(f -> (OAuth2LoginAuthenticationFilter) f)
+                .findFirst()
+                .orElseThrow();
+        var sessionStrategy = (org.springframework.security.web.authentication.session.SessionAuthenticationStrategy)
+                ReflectionTestUtils.getField(loginFilter, "sessionStrategy");
+        assertThat(sessionStrategy).isNotNull();
+
+        LocalAccount.GooglePrincipal googlePrincipal = createOidcPrincipal(Role.PATIENT, 909L, "oauth@clinicgrid.tech");
+        OAuth2AuthenticationToken googleAuth = new OAuth2AuthenticationToken(
+                googlePrincipal, googlePrincipal.getAuthorities(), "google");
+
+        MockHttpServletRequest disappearedReq = new MockHttpServletRequest("GET", "/login/oauth2/code/google");
+        disappearedReq.setAttribute(SecurityConfig.ACTIVE_SESSION_ID_ATTR, "session-lost-mid-request");
+        MockHttpServletResponse disappearedRes = new MockHttpServletResponse();
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> sessionStrategy.onAuthentication(googleAuth, disappearedReq, disappearedRes))
+                .isInstanceOf(org.springframework.security.web.authentication.session.SessionAuthenticationException.class);
+        assertThat(disappearedReq.getSession(false)).isNull();
+
+        revocationRegistry.markSessionRevoked("session-revoked-before-fixation");
+        MockHttpServletRequest revokedReq = new MockHttpServletRequest("GET", "/login/oauth2/code/google");
+        revokedReq.setRequestedSessionId("session-revoked-before-fixation");
+        MockHttpServletResponse revokedRes = new MockHttpServletResponse();
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> sessionStrategy.onAuthentication(googleAuth, revokedReq, revokedRes))
+                .isInstanceOf(org.springframework.security.web.authentication.session.SessionAuthenticationException.class);
+        assertThat(revokedReq.getSession(false)).isNull();
+
+        HttpServletRequest disappearingPreRequest = mock(HttpServletRequest.class);
+        MockHttpSession disappearingSession = new MockHttpSession();
+        when(disappearingPreRequest.getSession(false)).thenReturn(disappearingSession).thenReturn(null);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> sessionStrategy.onAuthentication(googleAuth, disappearingPreRequest, disappearedRes))
+                .isInstanceOf(org.springframework.security.web.authentication.session.SessionAuthenticationException.class);
+
+        MockHttpSession rotatedPreSession = new MockHttpSession();
+        MockHttpServletRequest rotatedBeforeLookupReq = new MockHttpServletRequest("GET", "/login/oauth2/code/google");
+        rotatedBeforeLookupReq.setAttribute(SecurityConfig.ACTIVE_SESSION_ID_ATTR, "session-started-before-rotation");
+        rotatedBeforeLookupReq.setSession(rotatedPreSession);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> sessionStrategy.onAuthentication(googleAuth, rotatedBeforeLookupReq, disappearedRes))
+                .isInstanceOf(org.springframework.security.web.authentication.session.SessionAuthenticationException.class);
+        assertThat(rotatedBeforeLookupReq.getSession(false).getId()).isEqualTo(rotatedPreSession.getId());
+
+        MockHttpSession oauthSession = new MockHttpSession();
+        String oauthSessionId = oauthSession.getId();
+        MockHttpServletRequest callbackPreFilterReq = new MockHttpServletRequest("GET", "/oauth2/authorization/google");
+        callbackPreFilterReq.setSession(oauthSession);
+        MockHttpServletResponse callbackPreFilterRes = new MockHttpServletResponse();
+        try {
+            chain.doFilter(callbackPreFilterReq, callbackPreFilterRes, new MockFilterChain());
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+        assertThat(callbackPreFilterReq.getAttribute(SecurityConfig.ACTIVE_SESSION_ID_ATTR)).isEqualTo(oauthSessionId);
     }
 }

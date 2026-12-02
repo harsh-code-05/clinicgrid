@@ -61,6 +61,15 @@ public interface AppointmentRepository extends JpaRepository<Appointment, Long> 
     boolean existsConfirmedAppointmentForSlot(@Param("slotId") Long slotId);
 
     @Query("""
+            SELECT a.doctor.id, s.date, s.startTime, s.endTime FROM Appointment a JOIN a.slot s
+            WHERE a.doctor.id IN :doctorIds AND s.date IN :dates
+            AND a.status = com.harsh.hospitalmanagement.enums.AppointmentStatus.CONFIRMED
+            """)
+    List<Object[]> findConfirmedIntervalsByDoctorIdsAndDates(
+            @Param("doctorIds") java.util.Collection<Long> doctorIds,
+            @Param("dates") java.util.Collection<LocalDate> dates);
+
+    @Query("""
             SELECT a FROM Appointment a JOIN FETCH a.slot s
             WHERE a.doctor.id = :doctorId AND s.date = :date
             AND a.status = com.harsh.hospitalmanagement.enums.AppointmentStatus.CONFIRMED

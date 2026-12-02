@@ -28,12 +28,13 @@ class ReleaseAttestationPostgresPoolingTest {
     private static final String ADMIN = "hms_attestation_admin";
     private static final String RUNTIME = "hms_attestation_runtime";
     private static final Pattern MIGRATION = Pattern.compile("""
-            "version"\\s*:\\s*(\\d+),\\s*"id"\\s*:\\s*"([^"]+)",\\s*"path"\\s*:\\s*"[^"]+",\\s*"sha256"\\s*:\\s*"([0-9a-f]{64})"
+            "version"\\s*:\\s*(\\d+),\\s*"id"\\s*:\\s*"([^"]+)",\\s*"path"\\s*:\\s*"([^"]+)",\\s*"sha256"\\s*:\\s*"([0-9a-f]{64})"
             """.strip());
 
     private static String url;
     private static String oid;
     private static String digestQuery;
+    private static String versionNineDigest;
     private static String expectedDigest;
 
     @BeforeAll
@@ -58,18 +59,37 @@ class ReleaseAttestationPostgresPoolingTest {
             createAttestedCatalog(admin);
             admin.execute("CREATE TEMP TABLE hms_attestation_legacy_marker (id integer)");
             admin.execute(reviewedSql);
-            expectedDigest = admin.queryForObject("SELECT pg_temp.hms_catalog_digest()", String.class);
-            assertThat(expectedDigest).matches("[0-9a-f]{64}");
-            populateLedger(admin, resource("database/migration-manifest.json"));
+            applyMigrationsAndRecordDigests(admin, resource("database/migration-manifest.json"));
         }
     }
 
     @Test
-    void executesCanonicalDigestWithSameResultAsMigrationHelper() {
+    void attestsVersionTenAfterCanonicalDisco03Upgrade() {
         try (HikariDataSource pool = runtimePool()) {
             JdbcTemplate runtime = new JdbcTemplate(pool);
+            assertThat(runtime.queryForList("""
+                    SELECT catalog_sha256 FROM hms_migration.migration_ledger
+                    WHERE version IN (9, 10) ORDER BY version
+                    """, String.class)).containsExactly(versionNineDigest, expectedDigest);
+            assertThat(versionNineDigest).isNotEqualTo(expectedDigest);
             assertThat(ReleaseAttestationGate.calculateCatalogDigest(runtime, digestQuery)).isEqualTo(expectedDigest);
             new ReleaseAttestationGate(runtime, oid).verifyBeforeWebServerStartup();
+        }
+    }
+
+    @Test
+    void versionTenWithVersionNineDigestFailsClosed() throws SQLException {
+        try (Connection connection = DriverManager.getConnection(url, ADMIN, "");
+             HikariDataSource pool = runtimePool()) {
+            JdbcTemplate admin = pinned(connection);
+            admin.update("UPDATE hms_migration.migration_ledger SET catalog_sha256 = ? WHERE version = 10",
+                    versionNineDigest);
+            try {
+                assertStartupBlocked(new JdbcTemplate(pool), oid);
+            } finally {
+                admin.update("UPDATE hms_migration.migration_ledger SET catalog_sha256 = ? WHERE version = 10",
+                        expectedDigest);
+            }
         }
     }
 
@@ -143,10 +163,10 @@ class ReleaseAttestationPostgresPoolingTest {
             JdbcTemplate admin = pinned(connection);
             admin.execute("ALTER TABLE hms_migration.migration_ledger ALTER COLUMN catalog_sha256 DROP NOT NULL");
             try {
-                admin.update("UPDATE hms_migration.migration_ledger SET catalog_sha256 = NULL WHERE version = 9");
+                admin.update("UPDATE hms_migration.migration_ledger SET catalog_sha256 = NULL WHERE version = 10");
                 assertStartupBlocked(new JdbcTemplate(pool), oid);
             } finally {
-                admin.update("UPDATE hms_migration.migration_ledger SET catalog_sha256 = ? WHERE version = 9", expectedDigest);
+                admin.update("UPDATE hms_migration.migration_ledger SET catalog_sha256 = ? WHERE version = 10", expectedDigest);
                 admin.execute("ALTER TABLE hms_migration.migration_ledger ALTER COLUMN catalog_sha256 SET NOT NULL");
             }
         }
@@ -191,6 +211,111 @@ class ReleaseAttestationPostgresPoolingTest {
                                 error -> assertThat(error.getSQLState()).isEqualTo("42501"));
             } finally {
                 connection.rollback();
+            }
+        }
+    }
+
+    @Test
+    void noInheritOwnerMembershipAndLedgerTruncateFailClosed() throws SQLException {
+        try (Connection connection = DriverManager.getConnection(url, ADMIN, "");
+             HikariDataSource pool = runtimePool()) {
+            JdbcTemplate admin = pinned(connection);
+            JdbcTemplate runtime = new JdbcTemplate(pool);
+
+            admin.execute("GRANT " + ADMIN + " TO " + RUNTIME + " WITH INHERIT FALSE");
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE " + ADMIN + " FROM " + RUNTIME);
+            }
+
+            admin.execute("GRANT TRUNCATE ON hms_migration.migration_ledger TO " + RUNTIME);
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE TRUNCATE ON hms_migration.migration_ledger FROM " + RUNTIME);
+            }
+
+            admin.execute("GRANT UPDATE (catalog_sha256) ON hms_migration.migration_ledger TO " + RUNTIME);
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE UPDATE (catalog_sha256) ON hms_migration.migration_ledger FROM " + RUNTIME);
+            }
+
+            String helperRole = "hms_attestation_writer_helper";
+            admin.execute("CREATE ROLE " + helperRole + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            admin.execute("GRANT UPDATE ON hms_migration.release_target TO " + helperRole);
+            admin.execute("GRANT " + helperRole + " TO " + RUNTIME + " WITH INHERIT FALSE");
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE " + helperRole + " FROM " + RUNTIME);
+                admin.execute("REVOKE ALL ON hms_migration.release_target FROM " + helperRole);
+                admin.execute("DROP ROLE " + helperRole);
+            }
+
+            String createHelperRole = "hms_attestation_create_helper";
+            admin.execute("CREATE ROLE " + createHelperRole + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            admin.execute("GRANT CREATE ON SCHEMA public TO " + createHelperRole);
+            admin.execute("GRANT " + createHelperRole + " TO " + RUNTIME + " WITH INHERIT FALSE");
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE " + createHelperRole + " FROM " + RUNTIME);
+                admin.execute("REVOKE CREATE ON SCHEMA public FROM " + createHelperRole);
+                admin.execute("DROP ROLE " + createHelperRole);
+            }
+
+            String dbCreateHelperRole = "hms_attestation_db_create_helper";
+            admin.execute("CREATE ROLE " + dbCreateHelperRole + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            admin.execute("DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO " + dbCreateHelperRole + "', current_database()); END $$;");
+            admin.execute("GRANT " + dbCreateHelperRole + " TO " + RUNTIME + " WITH INHERIT FALSE");
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE " + dbCreateHelperRole + " FROM " + RUNTIME);
+                admin.execute("DO $$ BEGIN EXECUTE format('REVOKE CREATE ON DATABASE %I FROM " + dbCreateHelperRole + "', current_database()); END $$;");
+                admin.execute("DROP ROLE " + dbCreateHelperRole);
+            }
+
+            String pgdataHelperRole = "hms_attestation_pgdata_helper";
+            admin.execute("CREATE ROLE " + pgdataHelperRole + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            admin.execute("CREATE SCHEMA pgdata");
+            admin.execute("GRANT CREATE ON SCHEMA pgdata TO " + pgdataHelperRole);
+            admin.execute("GRANT " + pgdataHelperRole + " TO " + RUNTIME + " WITH INHERIT FALSE");
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE " + pgdataHelperRole + " FROM " + RUNTIME);
+                admin.execute("DROP SCHEMA pgdata CASCADE");
+                admin.execute("DROP ROLE " + pgdataHelperRole);
+            }
+
+            String typeOwnerRole = "hms_attestation_type_owner";
+            admin.execute("CREATE ROLE " + typeOwnerRole + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            admin.execute("ALTER TYPE public.hms_attestation_status OWNER TO " + typeOwnerRole);
+            admin.execute("GRANT " + typeOwnerRole + " TO " + RUNTIME + " WITH INHERIT FALSE");
+            try {
+                try (Connection rtConn = pool.getConnection()) {
+                    assertThat(ReleaseAttestationGate.calculateCatalogDigest(pinned(rtConn), digestQuery))
+                            .isEqualTo(expectedDigest);
+                }
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("REVOKE " + typeOwnerRole + " FROM " + RUNTIME);
+                admin.execute("ALTER TYPE public.hms_attestation_status OWNER TO " + ADMIN);
+                admin.execute("DROP ROLE " + typeOwnerRole);
+            }
+
+            admin.execute("""
+                    INSERT INTO hms_migration.release_target (database_name, database_oid, purpose)
+                    VALUES ('hms_extra_target', 999999, 'DISPOSABLE_TEST')
+                    """);
+            try {
+                assertStartupBlocked(runtime, oid);
+            } finally {
+                admin.execute("DELETE FROM hms_migration.release_target WHERE database_name = 'hms_extra_target'");
             }
         }
     }
@@ -272,17 +397,30 @@ class ReleaseAttestationPostgresPoolingTest {
                 """);
     }
 
-    private static void populateLedger(JdbcTemplate admin, String manifest) {
+    private static void applyMigrationsAndRecordDigests(JdbcTemplate admin, String manifest) throws IOException {
+        admin.queryForObject("SELECT set_config('hms.migration_target', current_database(), false)", String.class);
         var migrations = MIGRATION.matcher(manifest);
         int count = 0;
         while (migrations.find()) {
+            int version = Integer.parseInt(migrations.group(1));
+            assertThat(version).isEqualTo(++count);
+            String checksum = migrations.group(4);
+            byte[] sql = ReleaseAttestationGate.validatePackagedResource(
+                    migrations.group(3), checksum, ReleaseAttestationPostgresPoolingTest.class.getClassLoader());
+            admin.execute(new String(sql, StandardCharsets.UTF_8));
+            String digest = admin.queryForObject("SELECT pg_temp.hms_catalog_digest()", String.class);
+            assertThat(digest).matches("[0-9a-f]{64}");
             admin.update("""
                     INSERT INTO hms_migration.migration_ledger (version, migration_id, sha256, catalog_sha256)
                     VALUES (?, ?, ?, ?)
-                    """, Integer.parseInt(migrations.group(1)), migrations.group(2), migrations.group(3), expectedDigest);
-            count++;
+                    """, version, migrations.group(2), checksum, digest);
+            if (version == 9) {
+                versionNineDigest = digest;
+            } else if (version == 10) {
+                expectedDigest = digest;
+            }
         }
-        assertThat(count).isEqualTo(9);
+        assertThat(count).isEqualTo(10);
     }
 
     private static void assertStartupBlocked(JdbcTemplate runtime, String expectedOid) {

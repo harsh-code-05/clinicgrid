@@ -10,12 +10,17 @@ import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.exception.ResourceNotFoundException;
 import com.harsh.hospitalmanagement.repository.PatientRepository;
 import com.harsh.hospitalmanagement.repository.UserRepository;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Locale;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
 @Service
 public class UserService {
@@ -23,6 +28,8 @@ public class UserService {
     private final UserRepository userRepository;
     private final PatientRepository patientRepository;
     private final PasswordEncoder passwordEncoder;
+    @PersistenceContext
+    private EntityManager entityManager;
 
     public UserService(
             UserRepository userRepository,
@@ -58,7 +65,8 @@ public class UserService {
                     "Public registration is allowed only for PATIENT role");
         }
 
-        String trimmed = request.getEmail().trim();
+        String trimmed = TextInputSanitizer.requireBoundedText(request.getEmail(), 255, "Email");
+        TextInputSanitizer.requireValidBcryptPassword(request.getPassword());
         String normalizedEmail = trimmed.toLowerCase(Locale.ROOT);
 
         if (userRepository.existsByEmail(trimmed) || userRepository.existsByEmailIgnoreCase(normalizedEmail)) {
@@ -82,7 +90,8 @@ public class UserService {
                     "Staff role must be DOCTOR or ADMIN");
         }
 
-        String trimmed = request.getEmail().trim();
+        String trimmed = TextInputSanitizer.requireBoundedText(request.getEmail(), 255, "Email");
+        TextInputSanitizer.requireValidBcryptPassword(request.getPassword());
         String normalizedEmail = trimmed.toLowerCase(Locale.ROOT);
 
         if (userRepository.existsByEmail(trimmed) || userRepository.existsByEmailIgnoreCase(normalizedEmail)) {
@@ -97,6 +106,7 @@ public class UserService {
         return userRepository.save(user);
     }
 
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public User findOrCreateGoogleUser(
             String email,
             String googleId) {
@@ -117,15 +127,15 @@ public class UserService {
             return byGoogleId.get();
         }
 
-        // 2. Check if an account already exists with this verified email -> safely link Google identity
+        // 2. Refuse silent auto-linking when an existing account shares this email without this Google ID.
+        // Local registration does not verify email ownership, so unattended linking enables pre-hijacking.
         Optional<User> byEmail = userRepository.findByEmailIgnoreCase(normalizedEmail);
         if (byEmail.isPresent()) {
             User existingUser = byEmail.get();
             if (existingUser.getGoogleId() != null && !existingUser.getGoogleId().equals(cleanGoogleId)) {
                 throw new BadRequestException("This account is already linked to a different Google account");
             }
-            existingUser.setGoogleId(cleanGoogleId);
-            return userRepository.save(existingUser);
+            throw new BadRequestException("An account with this email already exists. Sign in with your password to link Google access.");
         }
 
         // 3. New Google user -> default strictly to PATIENT (never DOCTOR or ADMIN)
@@ -146,5 +156,75 @@ public class UserService {
         }
 
         return savedUser;
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public User linkGoogleAccountAfterPasswordVerification(Long userId, String email, String googleId) {
+        return linkGoogleAccountAfterPasswordVerification(userId, email, googleId, null);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public User linkGoogleAccountAfterPasswordVerification(
+            Long userId, String email, String googleId, BooleanSupplier activeSessionGuard) {
+        if (userId == null) {
+            throw new BadRequestException("Authenticated user ID is required");
+        }
+        if (email == null || email.isBlank()) {
+            throw new BadRequestException("Email is required");
+        }
+        if (googleId == null || googleId.isBlank()) {
+            throw new BadRequestException("Google ID is required");
+        }
+        ActorRoleGuard.requireActiveSession(activeSessionGuard);
+
+        String normalizedEmail = email.trim().toLowerCase(Locale.ROOT);
+        String cleanGoogleId = googleId.trim();
+
+        User target = lockAndRefreshUser(userId)
+                .orElseThrow(() -> new BadRequestException("Authenticated user not found"));
+        ActorRoleGuard.requireActiveSession(activeSessionGuard);
+        if (target.getEmail() == null || !target.getEmail().trim().toLowerCase(Locale.ROOT).equals(normalizedEmail)) {
+            throw new BadRequestException("Google email does not match the signed-in account");
+        }
+
+        Optional<User> byGoogleId = userRepository.findByGoogleId(cleanGoogleId);
+        if (byGoogleId.isPresent() && !byGoogleId.get().getId().equals(target.getId())) {
+            throw new BadRequestException("This Google account is already linked to another user");
+        }
+        if (target.getGoogleId() != null && !target.getGoogleId().equals(cleanGoogleId)) {
+            throw new BadRequestException("This account is already linked to a different Google account");
+        }
+
+        target.setGoogleId(cleanGoogleId);
+        return userRepository.save(target);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void revokePasswordForGoogleLinkedUser(Long userId) {
+        revokePasswordForGoogleLinkedUser(userId, null);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void revokePasswordForGoogleLinkedUser(Long userId, BooleanSupplier activeSessionGuard) {
+        if (userId == null) {
+            throw new BadRequestException("Authenticated user ID is required");
+        }
+        ActorRoleGuard.requireActiveSession(activeSessionGuard);
+        User target = lockAndRefreshUser(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+        ActorRoleGuard.requireActiveSession(activeSessionGuard);
+        if (target.getGoogleId() == null || target.getGoogleId().isBlank()) {
+            throw new ForbiddenException("Password sign-in cannot be disabled without a linked Google account");
+        }
+        target.setPassword(null);
+        userRepository.save(target);
+    }
+
+    private Optional<User> lockAndRefreshUser(Long userId) {
+        Optional<User> locked = userRepository.findByIdForUpdate(userId);
+        if (locked.isPresent() && entityManager != null && entityManager.contains(locked.get())) {
+            entityManager.refresh(locked.get());
+        }
+        return locked;
     }
 }

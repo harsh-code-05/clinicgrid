@@ -5,20 +5,25 @@ import com.harsh.hospitalmanagement.entity.AppointmentSlot;
 import com.harsh.hospitalmanagement.entity.Doctor;
 import com.harsh.hospitalmanagement.entity.DoctorAvailability;
 import com.harsh.hospitalmanagement.entity.Patient;
+import com.harsh.hospitalmanagement.entity.User;
 import com.harsh.hospitalmanagement.enums.AppointmentSlotOutcome;
 import com.harsh.hospitalmanagement.enums.AppointmentStatus;
 import com.harsh.hospitalmanagement.enums.AuditEventType;
 import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.SlotStatus;
+import com.harsh.hospitalmanagement.enums.VerificationStatus;
 import com.harsh.hospitalmanagement.exception.BadRequestException;
 import com.harsh.hospitalmanagement.exception.ConflictException;
 import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.exception.ResourceNotFoundException;
 import com.harsh.hospitalmanagement.repository.AppointmentRepository;
 import com.harsh.hospitalmanagement.repository.AppointmentSlotRepository;
+import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
 import com.harsh.hospitalmanagement.repository.PatientRepository;
+import com.harsh.hospitalmanagement.repository.UserRepository;
 import com.harsh.hospitalmanagement.security.LocalAccount;
+import com.harsh.hospitalmanagement.websocket.HttpSessionRevocationRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -34,11 +39,11 @@ import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 @Service
 public class AppointmentService {
 
-    private static final String DEFAULT_SCHEDULING_ZONE_ID = "Asia/Kolkata";
     private static final int MAX_CANCELLATION_REASON_LENGTH = 500;
 
     private final AppointmentRepository appointmentRepository;
@@ -46,7 +51,11 @@ public class AppointmentService {
     private final PatientRepository patientRepository;
     private final DoctorRepository doctorRepository;
     private final AuditLogService auditLogService;
+    private final DoctorApplicationRepository doctorApplicationRepository;
+    private final UserRepository userRepository;
     private final Clock clock;
+    @Autowired(required = false)
+    private HttpSessionRevocationRegistry sessionRevocationRegistry;
 
     @Autowired
     public AppointmentService(
@@ -55,6 +64,8 @@ public class AppointmentService {
             PatientRepository patientRepository,
             DoctorRepository doctorRepository,
             AuditLogService auditLogService,
+            DoctorApplicationRepository doctorApplicationRepository,
+            UserRepository userRepository,
             @Value("${hms.scheduling.zone-id:Asia/Kolkata}") String schedulingZoneId) {
         this(
                 appointmentRepository,
@@ -62,23 +73,9 @@ public class AppointmentService {
                 patientRepository,
                 doctorRepository,
                 auditLogService,
+                doctorApplicationRepository,
+                userRepository,
                 Clock.system(ZoneId.of(schedulingZoneId))
-        );
-    }
-
-    public AppointmentService(
-            AppointmentRepository appointmentRepository,
-            AppointmentSlotRepository appointmentSlotRepository,
-            PatientRepository patientRepository,
-            DoctorRepository doctorRepository,
-            AuditLogService auditLogService) {
-        this(
-                appointmentRepository,
-                appointmentSlotRepository,
-                patientRepository,
-                doctorRepository,
-                auditLogService,
-                Clock.system(ZoneId.of(DEFAULT_SCHEDULING_ZONE_ID))
         );
     }
 
@@ -88,12 +85,16 @@ public class AppointmentService {
             PatientRepository patientRepository,
             DoctorRepository doctorRepository,
             AuditLogService auditLogService,
+            DoctorApplicationRepository doctorApplicationRepository,
+            UserRepository userRepository,
             Clock clock) {
-        this.appointmentRepository = appointmentRepository;
-        this.appointmentSlotRepository = appointmentSlotRepository;
-        this.patientRepository = patientRepository;
-        this.doctorRepository = doctorRepository;
-        this.auditLogService = auditLogService;
+        this.appointmentRepository = Objects.requireNonNull(appointmentRepository, "AppointmentRepository is required");
+        this.appointmentSlotRepository = Objects.requireNonNull(appointmentSlotRepository, "AppointmentSlotRepository is required");
+        this.patientRepository = Objects.requireNonNull(patientRepository, "PatientRepository is required");
+        this.doctorRepository = Objects.requireNonNull(doctorRepository, "DoctorRepository is required");
+        this.auditLogService = Objects.requireNonNull(auditLogService, "AuditLogService is required");
+        this.doctorApplicationRepository = Objects.requireNonNull(doctorApplicationRepository, "DoctorApplicationRepository is required");
+        this.userRepository = Objects.requireNonNull(userRepository, "UserRepository is required");
         this.clock = Objects.requireNonNull(clock, "Clock is required");
     }
 
@@ -102,11 +103,14 @@ public class AppointmentService {
             LocalAccount actor,
             String role) {
 
+        Role effectiveRole = ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "You are not allowed to access this appointment");
+
         Appointment appointment = appointmentRepository.findById(id)
                 .orElseThrow(() ->
                         new ResourceNotFoundException("Appointment not found"));
 
-        if ("ROLE_ADMIN".equals(role)) {
+        if (effectiveRole == Role.ADMIN) {
             return appointment;
         }
 
@@ -121,7 +125,11 @@ public class AppointmentService {
         boolean patientOwner = actor.id() == patientUserId;
         boolean doctorOwner = actor.id() == doctorUserId;
 
-        if (!patientOwner && !doctorOwner) {
+        boolean authorized = (effectiveRole == Role.PATIENT && patientOwner)
+                || (effectiveRole == Role.DOCTOR && doctorOwner
+                        && appointment.getDoctor().getUser().getRole() == Role.DOCTOR);
+
+        if (!authorized) {
             throw new ForbiddenException(
                     "You are not allowed to access this appointment");
         }
@@ -133,18 +141,21 @@ public class AppointmentService {
             LocalAccount actor,
             String role) {
 
-        if ("ROLE_ADMIN".equals(role)) {
+        Role effectiveRole = ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "You are not allowed to access appointments");
+
+        if (effectiveRole == Role.ADMIN) {
             return appointmentRepository
                     .findAllByOrderByCreatedAtDesc();
         }
 
-        if ("ROLE_PATIENT".equals(role)) {
+        if (effectiveRole == Role.PATIENT) {
             return appointmentRepository
                     .findByPatient_User_IdOrderByCreatedAtDesc(
                             actor.id());
         }
 
-        if ("ROLE_DOCTOR".equals(role)) {
+        if (effectiveRole == Role.DOCTOR) {
             return appointmentRepository
                     .findByDoctor_User_IdOrderByCreatedAtDesc(
                             actor.id());
@@ -163,6 +174,15 @@ public class AppointmentService {
             String reason,
             LocalAccount actor) {
 
+        BooleanSupplier activeSessionCheck =
+                ActorRoleGuard.resolveRequestSessionGuard(actor, sessionRevocationRegistry);
+        if (activeSessionCheck != null && !activeSessionCheck.getAsBoolean()) {
+            throw new ConflictException("ACCOUNT_SWITCHED",
+                    "Your signed-in session expired or changed. Please sign in and try again.");
+        }
+        ActorRoleGuard.requireRole(
+                userRepository, actor, Role.PATIENT, "Only patients can book an appointment");
+
         Patient patient = patientRepository.findById(patientId)
                 .orElseThrow(() ->
                         new ResourceNotFoundException("Patient not found"));
@@ -173,19 +193,36 @@ public class AppointmentService {
             throw new ForbiddenException(
                     "You are not allowed to book an appointment for this patient");
         }
+        if (patient.getUser().getRole() != Role.PATIENT) {
+            throw new ForbiddenException("Only patients can book an appointment");
+        }
 
-        Doctor doctor = doctorRepository.findById(doctorId)
+        // Acquire the Doctor lock before hydrating Doctor/User state into the persistence context.
+        Doctor doctor = doctorRepository.findByIdForUpdate(doctorId)
                 .orElseThrow(() ->
                         new ResourceNotFoundException("Doctor not found"));
 
-        if (doctor.getVerificationStatus() != com.harsh.hospitalmanagement.enums.VerificationStatus.VERIFIED) {
-            throw new ForbiddenException("Doctor is not verified for patient appointments");
+        requireDoctorApprovedForBooking(doctor);
+
+        long slotDoctorId = appointmentSlotRepository.findDoctorIdById(slotId)
+                .orElseThrow(() -> new ResourceNotFoundException("Appointment slot not found"));
+        if (slotDoctorId != doctor.getId()) {
+            throw new BadRequestException("Slot does not belong to this doctor");
         }
 
-        AppointmentSlot slot = lockOffer(slotId);
-        if (slot.getDoctor().getVerificationStatus() != com.harsh.hospitalmanagement.enums.VerificationStatus.VERIFIED) {
-            throw new ForbiddenException("Doctor is not verified for patient appointments");
+        AppointmentSlot slot = appointmentSlotRepository.findByIdForUpdate(slotId)
+                .orElseThrow(() -> new ResourceNotFoundException("Appointment slot not found"));
+        if (!slot.getDoctor().getId().equals(doctor.getId())) {
+            throw new BadRequestException("Slot does not belong to this doctor");
         }
+        // Recheck live session validity and live patient role after waiting on the doctor schedule lock.
+        if (activeSessionCheck != null && !activeSessionCheck.getAsBoolean()) {
+            throw new ConflictException("ACCOUNT_SWITCHED",
+                    "Your signed-in session expired or changed. Please sign in and try again.");
+        }
+        ActorRoleGuard.requireRole(
+                userRepository, actor, Role.PATIENT, "Only patients can book an appointment");
+        requireDoctorApprovedForBooking(slot.getDoctor());
         if (slot.getOfferVersion() != null) {
             throw new ConflictException("OFFER_REQUIRES_UPGRADE", "Refresh to book this updated offer");
         }
@@ -224,6 +261,31 @@ public class AppointmentService {
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Appointment bookVersionedOffer(Long slotId, LocalDate expectedDate, UUID offerVersion, String reason,
                                            LocalAccount actor) {
+        return bookVersionedOffer(slotId, expectedDate, offerVersion, reason, null,
+                ActorRoleGuard.resolveRequestSessionGuard(actor, sessionRevocationRegistry), actor);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Appointment bookVersionedOffer(Long slotId, LocalDate expectedDate, UUID offerVersion, String reason,
+                                           Long expectedPatientUserId, LocalAccount actor) {
+        return bookVersionedOffer(slotId, expectedDate, offerVersion, reason, expectedPatientUserId,
+                ActorRoleGuard.resolveRequestSessionGuard(actor, sessionRevocationRegistry), actor);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Appointment bookVersionedOffer(Long slotId, LocalDate expectedDate, UUID offerVersion, String reason,
+                                           Long expectedPatientUserId, BooleanSupplier activeSessionCheck,
+                                           LocalAccount actor) {
+        if (activeSessionCheck != null && !activeSessionCheck.getAsBoolean()) {
+            throw new ConflictException("ACCOUNT_SWITCHED",
+                    "Your signed-in session expired or changed. Please sign in and try again.");
+        }
+        if (expectedPatientUserId != null && (actor == null || !expectedPatientUserId.equals(actor.id()))) {
+            throw new ConflictException("ACCOUNT_SWITCHED",
+                    "Your signed-in account changed. Refresh the page and sign in again.");
+        }
+        ActorRoleGuard.requireRole(
+                userRepository, actor, Role.PATIENT, "Only patients can book an appointment");
         Patient patient = patientRepository.findByUser_Id(actor.id())
                 .orElseThrow(() -> new ResourceNotFoundException("Patient profile not found"));
         if (patient.getUser().getRole() != Role.PATIENT) {
@@ -233,9 +295,18 @@ public class AppointmentService {
             throw new BadRequestException("Expected date and offer version are required");
         }
         AppointmentSlot slot = lockOffer(slotId);
-        if (slot.getDoctor().getVerificationStatus() != com.harsh.hospitalmanagement.enums.VerificationStatus.VERIFIED) {
-            throw new ForbiddenException("Doctor is not verified for patient appointments");
+        // Recheck live session validity, expected account, and live patient role after acquiring the schedule lock.
+        if (activeSessionCheck != null && !activeSessionCheck.getAsBoolean()) {
+            throw new ConflictException("ACCOUNT_SWITCHED",
+                    "Your signed-in session expired or changed. Please sign in and try again.");
         }
+        if (expectedPatientUserId != null && !expectedPatientUserId.equals(actor.id())) {
+            throw new ConflictException("ACCOUNT_SWITCHED",
+                    "Your signed-in account changed. Refresh the page and sign in again.");
+        }
+        ActorRoleGuard.requireRole(
+                userRepository, actor, Role.PATIENT, "Only patients can book an appointment");
+        requireDoctorApprovedForBooking(slot.getDoctor());
         Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
         if (!offerVersion.equals(slot.getOfferVersion()) || !expectedDate.equals(slot.getDate())
                 || !appointmentSlotRepository.isDiscoverableOffer(slotId)
@@ -264,9 +335,8 @@ public class AppointmentService {
     }
 
     private Appointment confirmBooking(Patient patient, AppointmentSlot slot, String reason, LocalAccount actor) {
-        if (slot.getDoctor().getVerificationStatus() != com.harsh.hospitalmanagement.enums.VerificationStatus.VERIFIED) {
-            throw new ForbiddenException("Doctor is not verified for patient appointments");
-        }
+        requireDoctorApprovedForBooking(slot.getDoctor());
+        String normalizedReason = TextInputSanitizer.requireBoundedText(reason, 255, "Appointment reason");
         slot.setStatus(SlotStatus.BOOKED);
 
         Doctor doctor = slot.getDoctor();
@@ -275,7 +345,7 @@ public class AppointmentService {
         appointment.setPatient(patient);
         appointment.setDoctor(doctor);
         appointment.setSlot(slot);
-        appointment.setReason(reason);
+        appointment.setReason(normalizedReason);
         appointment.setStatus(AppointmentStatus.CONFIRMED);
         appointment.setCreatedAt(LocalDateTime.now(clock));
         if (slot.getOfferVersion() != null) {
@@ -320,9 +390,15 @@ public class AppointmentService {
             String role,
             String rawReason) {
 
-        Appointment appointment = lockAppointmentSchedule(appointmentId);
+        BooleanSupplier activeSessionCheck =
+                ActorRoleGuard.resolveRequestSessionGuard(actor, sessionRevocationRegistry);
+        requireActiveSession(activeSessionCheck);
 
-        Role actorRole = resolveActorRole(role);
+        Appointment appointment = lockAppointmentSchedule(appointmentId);
+        requireActiveSession(activeSessionCheck);
+
+        Role actorRole = ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "You are not allowed to cancel this appointment");
         boolean admin = actorRole == Role.ADMIN;
 
         Long patientUserId = appointment.getPatient()
@@ -334,7 +410,8 @@ public class AppointmentService {
                 .getId();
 
         boolean patientOwner = actor.id() == patientUserId;
-        boolean doctorOwner = actor.id() == doctorUserId;
+        boolean doctorOwner = actor.id() == doctorUserId
+                && userRepository.findRoleById(doctorUserId).orElse(null) == Role.DOCTOR;
 
         boolean authorized = admin
                 || (actorRole == Role.DOCTOR && doctorOwner)
@@ -362,6 +439,9 @@ public class AppointmentService {
                 .orElseThrow(() ->
                         new ResourceNotFoundException(
                                 "Appointment slot not found"));
+        requireActiveSession(activeSessionCheck);
+        ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "You are not allowed to cancel this appointment");
 
         Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
         if (!now.isBefore(slotStartInstant(slot))) {
@@ -409,6 +489,7 @@ public class AppointmentService {
         }
         if (slot.isRetired()) {
             slot.setStatus(SlotStatus.AVAILABLE);
+            rotateOfferVersion(slot);
             return AppointmentSlotOutcome.RETAINED_UNAVAILABLE;
         }
         if (appointmentRepository.existsOverlappingConfirmedAppointmentExcludingId(
@@ -418,24 +499,30 @@ public class AppointmentService {
                 slot.getEndTime(),
                 appointment.getId())) {
             slot.setStatus(SlotStatus.BLOCKED);
-            if (slot.getOfferVersion() != null) {
-                slot.setOfferVersion(UUID.randomUUID());
-            }
+            rotateOfferVersion(slot);
             return AppointmentSlotOutcome.OVERLAP;
         }
         if (!hasValidActiveProvenance(slot)) {
             slot.setRetired(true);
             slot.setStatus(SlotStatus.AVAILABLE);
+            rotateOfferVersion(slot);
             return AppointmentSlotOutcome.WITHHELD;
         }
         slot.setStatus(SlotStatus.AVAILABLE);
-        if (slot.getOfferVersion() != null) {
-            slot.setOfferVersion(UUID.randomUUID());
-        }
+        rotateOfferVersion(slot);
         return AppointmentSlotOutcome.RELEASED;
     }
 
+    private static void rotateOfferVersion(AppointmentSlot slot) {
+        if (slot.getOfferVersion() != null) {
+            slot.setOfferVersion(UUID.randomUUID());
+        }
+    }
+
     private boolean hasValidActiveProvenance(AppointmentSlot slot) {
+        if (!isDoctorApprovedAndActiveRole(slot.getDoctor())) {
+            return false;
+        }
         DoctorAvailability availability = slot.getAvailability();
         if (availability == null
                 || slot.getAvailabilityRevision() == null
@@ -457,17 +544,27 @@ public class AppointmentService {
         return true;
     }
 
-    private static Role resolveActorRole(String role) {
-        if ("ROLE_ADMIN".equals(role)) {
-            return Role.ADMIN;
+    private void requireDoctorApprovedForBooking(Doctor doctor) {
+        if (doctor == null || doctor.getVerificationStatus() != VerificationStatus.VERIFIED) {
+            throw new ForbiddenException("Doctor is not verified for patient appointments");
         }
-        if ("ROLE_DOCTOR".equals(role)) {
-            return Role.DOCTOR;
+        if (!isDoctorApprovedAndActiveRole(doctor)) {
+            throw new ForbiddenException("Doctor is not approved for patient appointments");
         }
-        if ("ROLE_PATIENT".equals(role)) {
-            return Role.PATIENT;
+    }
+
+    private boolean isDoctorApprovedAndActiveRole(Doctor doctor) {
+        if (doctor == null || doctor.getVerificationStatus() != VerificationStatus.VERIFIED) {
+            return false;
         }
-        return null;
+        User doctorUser = doctor.getUser();
+        if (doctorUser == null || doctorUser.getId() == null || doctorUser.getRole() != Role.DOCTOR) {
+            return false;
+        }
+        if (userRepository.findRoleById(doctorUser.getId()).orElse(null) != Role.DOCTOR) {
+            return false;
+        }
+        return doctorApplicationRepository.isEligibleForDoctorOperations(doctorUser.getId());
     }
 
     private static String normalizeCancellationReason(String rawReason) {
@@ -536,9 +633,16 @@ public class AppointmentService {
             LocalAccount actor,
             String role) {
 
-        Appointment appointment = lockAppointmentSchedule(appointmentId);
+        BooleanSupplier activeSessionCheck =
+                ActorRoleGuard.resolveRequestSessionGuard(actor, sessionRevocationRegistry);
+        requireActiveSession(activeSessionCheck);
 
-        boolean admin = "ROLE_ADMIN".equals(role);
+        Appointment appointment = lockAppointmentSchedule(appointmentId);
+        requireActiveSession(activeSessionCheck);
+
+        Role actorRole = ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "Only the assigned doctor or admin can complete this appointment");
+        boolean admin = actorRole == Role.ADMIN;
 
         Long doctorUserId = appointment.getDoctor()
                 .getUser()
@@ -546,7 +650,8 @@ public class AppointmentService {
 
         boolean doctorOwner = actor.id() == doctorUserId;
 
-        if (!admin && !doctorOwner) {
+        if (!admin && (actorRole != Role.DOCTOR || !doctorOwner
+                || userRepository.findRoleById(doctorUserId).orElse(null) != Role.DOCTOR)) {
             throw new ForbiddenException(
                     "Only the assigned doctor or admin can complete this appointment");
         }
@@ -562,6 +667,9 @@ public class AppointmentService {
                 .orElseThrow(() ->
                         new ResourceNotFoundException(
                                 "Appointment slot not found"));
+        requireActiveSession(activeSessionCheck);
+        ActorRoleGuard.requireMatchingRole(
+                userRepository, actor, role, "Only the assigned doctor or admin can complete this appointment");
 
         if (slot.getStatus() != SlotStatus.BOOKED) {
             throw new BadRequestException("Appointment slot is not booked");
@@ -591,6 +699,13 @@ public class AppointmentService {
         );
 
         return savedAppointment;
+    }
+
+    private static void requireActiveSession(BooleanSupplier activeSessionCheck) {
+        if (activeSessionCheck != null && !activeSessionCheck.getAsBoolean()) {
+            throw new ConflictException("ACCOUNT_SWITCHED",
+                    "Your signed-in session expired or changed. Please sign in and try again.");
+        }
     }
 
     private void lockDoctorSchedule(long doctorId) {

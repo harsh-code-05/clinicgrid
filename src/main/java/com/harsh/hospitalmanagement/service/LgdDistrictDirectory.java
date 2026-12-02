@@ -1,6 +1,7 @@
 package com.harsh.hospitalmanagement.service;
 
 import com.harsh.hospitalmanagement.dto.LocationSuggestion;
+import com.harsh.hospitalmanagement.exception.BadRequestException;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Component;
 
@@ -51,9 +52,12 @@ public class LgdDistrictDirectory {
     private final List<DirectoryLocation> localLocations;
     private final Map<String, String> canonicalStates;
     private final Map<String, Set<String>> stateValues;
+    private final List<StateOption> practiceStates;
+    private final Map<Integer, Integer> districtStateCodes;
 
     private static final Map<String, Set<String>> LOCATION_ALIASES = Map.ofEntries(
             Map.entry("bandra kurla complex", Set.of("bkc", "bandra kurla complex")),
+            Map.entry("delhi", Set.of("delhi", "new delhi")),
             Map.entry("gurugram", Set.of("gurgaon", "gurugram")),
             Map.entry("bengaluru", Set.of("bangalore", "bengaluru")),
             Map.entry("mumbai", Set.of("bombay", "mumbai")),
@@ -110,6 +114,12 @@ public class LgdDistrictDirectory {
         }
     }
 
+    public record StateOption(int code, String name, List<DistrictOption> districts) {}
+
+    public record DistrictOption(int code, String name) {}
+
+    public record DistrictDetails(int stateCode, String stateName, int districtCode, String districtName) {}
+
     public LgdDistrictDirectory() {
         this("locations/lgd-districts.tsv", "locations/india-localities.tsv");
     }
@@ -117,6 +127,8 @@ public class LgdDistrictDirectory {
     LgdDistrictDirectory(String districtResource, String localitiesResource) {
         Map<String, LocationSuggestion> rows = new LinkedHashMap<>();
         Map<Integer, String> states = new HashMap<>();
+        Map<Integer, List<DistrictOption>> districtsByState = new HashMap<>();
+        Map<Integer, Integer> stateByDistrict = new HashMap<>();
         try (var reader = new BufferedReader(new InputStreamReader(
                 new ClassPathResource(districtResource).getInputStream(), StandardCharsets.UTF_8))) {
             if (!HEADER.equals(reader.readLine())) {
@@ -139,6 +151,10 @@ public class LgdDistrictDirectory {
                 if (rows.putIfAbsent(district.id(), district) != null) {
                     throw new IllegalStateException("Duplicate LGD district code");
                 }
+                int districtCode = Integer.parseInt(district.id());
+                districtsByState.computeIfAbsent(stateCode, ignored -> new ArrayList<>())
+                        .add(new DistrictOption(districtCode, district.name()));
+                stateByDistrict.put(districtCode, stateCode);
             }
         } catch (IOException e) {
             throw new IllegalStateException("Cannot load the bundled LGD district directory", e);
@@ -147,6 +163,15 @@ public class LgdDistrictDirectory {
             throw new IllegalStateException("LGD district directory must cover all Indian states and Union Territories");
         }
         districts = Map.copyOf(rows);
+        districtStateCodes = Map.copyOf(stateByDistrict);
+        practiceStates = states.entrySet().stream()
+                .map(entry -> new StateOption(entry.getKey(), entry.getValue(),
+                        districtsByState.get(entry.getKey()).stream()
+                                .sorted(Comparator.comparing(DistrictOption::name, String.CASE_INSENSITIVE_ORDER)
+                                        .thenComparingInt(DistrictOption::code))
+                                .toList()))
+                .sorted(Comparator.comparing(StateOption::name, String.CASE_INSENSITIVE_ORDER))
+                .toList();
         Map<String, String> names = new HashMap<>();
         Map<String, Set<String>> variants = new HashMap<>();
         states.forEach((code, name) -> {
@@ -388,12 +413,45 @@ public class LgdDistrictDirectory {
         return r * c;
     }
 
-    Optional<String> canonicalState(String value) {
+    public Optional<String> canonicalState(String value) {
+        if (value == null || value.isBlank()) {
+            return Optional.empty();
+        }
         return Optional.ofNullable(canonicalStates.get(normalize(value)));
     }
 
     public Set<String> stateValues(String state) {
         return canonicalState(state).map(stateValues::get).orElse(Set.of());
+    }
+
+    public List<StateOption> practiceStates() {
+        return practiceStates;
+    }
+
+    public Optional<DistrictDetails> findDistrict(Integer districtCode) {
+        if (districtCode == null || districtCode <= 0) {
+            return Optional.empty();
+        }
+        Integer stateCode = districtStateCodes.get(districtCode);
+        LocationSuggestion suggestion = districts.get(districtCode.toString());
+        if (stateCode == null || suggestion == null) {
+            return Optional.empty();
+        }
+        return Optional.of(new DistrictDetails(stateCode, suggestion.state(), districtCode, suggestion.name()));
+    }
+
+    public int requirePracticeDistrict(Integer stateCode, Integer districtCode) {
+        if (stateCode == null || districtCode == null) {
+            throw new BadRequestException("Practice state and district are required");
+        }
+        Integer districtState = districtStateCodes.get(districtCode);
+        if (districtState == null) {
+            throw new BadRequestException("Select a valid practice district");
+        }
+        if (!districtState.equals(stateCode)) {
+            throw new BadRequestException("Practice district does not belong to the selected state");
+        }
+        return districtCode;
     }
 
     static String normalize(String value) {

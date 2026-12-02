@@ -20,6 +20,7 @@ public class DoctorApplicationResponse {
     private String lastName;
     private String qualification;
     private Integer experience;
+    private Integer practiceDistrictCode;
 
     private UserResponse user;
     private SpecializationResponse specialization;

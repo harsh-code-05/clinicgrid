@@ -10,6 +10,7 @@ import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartException;
 
@@ -92,6 +93,20 @@ public class GlobalExceptionHandler {
                 .body(response);
     }
 
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    public ResponseEntity<Map<String, Object>> handleMethodArgumentTypeMismatch(
+            MethodArgumentTypeMismatchException ex) {
+
+        Map<String, Object> response = new HashMap<>();
+
+        response.put("timestamp", LocalDateTime.now());
+        response.put("status", HttpStatus.BAD_REQUEST.value());
+        response.put("message", "Invalid value for parameter '" + ex.getName() + "'");
+
+        return SensitiveResponseHeaders.apply(ResponseEntity.status(HttpStatus.BAD_REQUEST))
+                .body(response);
+    }
+
     @ExceptionHandler(AuthenticationException.class)
     public ResponseEntity<Map<String, Object>> handleAuthenticationException(
             AuthenticationException ex) {
@@ -149,7 +164,7 @@ public class GlobalExceptionHandler {
             response.put("code", "SLOT_ALREADY_BOOKED");
             response.put("message", "This appointment slot is already booked. Please choose another available slot.");
         } else {
-            response.put("message", "A patient profile already exists or conflicts with an existing record");
+            response.put("message", "Request conflicts with an existing record or database constraint");
         }
 
         return SensitiveResponseHeaders.apply(ResponseEntity.status(HttpStatus.CONFLICT))
@@ -171,10 +186,6 @@ public class GlobalExceptionHandler {
                 if (msg != null && msg.toLowerCase(Locale.ROOT).contains(CONFIRMED_SLOT_UNIQUE_INDEX)) {
                     return true;
                 }
-            }
-            String message = cursor.getMessage();
-            if (message != null && message.toLowerCase(Locale.ROOT).contains(CONFIRMED_SLOT_UNIQUE_INDEX)) {
-                return true;
             }
             cursor = cursor.getCause();
         }

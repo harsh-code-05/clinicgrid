@@ -9,33 +9,46 @@ import javax.sql.DataSource;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /** Selects and attests the synthetic PostgreSQL database before Spring initializes JPA. */
 public final class PostgresTestTarget {
 
-    static final String ENABLED = "HMS_POSTGRES_TEST_ENABLED";
-    private static final String DATABASE = "HMS_POSTGRES_TEST_DATABASE";
-    private static final String OID = "HMS_POSTGRES_TEST_OID";
-    private static final String CONFIRM = "HMS_POSTGRES_TEST_CONFIRM";
-    private static final String USER = "HMS_POSTGRES_TEST_USER";
-    private static final String PASSWORD = "HMS_POSTGRES_TEST_PASSWORD";
-    private static final String HOST = "127.0.0.1";
-    private static final int PORT = 5433;
+    static final String ENABLED = IsolatedPostgresTestContract.ENV_ENABLED;
+    static final String ISOLATED = IsolatedPostgresTestContract.ENV_ISOLATED;
+    static final String PORT_ENV = IsolatedPostgresTestContract.ENV_PORT;
+    static final String NONCE = IsolatedPostgresTestContract.ENV_NONCE;
+    private static final String HOST = IsolatedPostgresTestContract.ISOLATED_HOST;
+    private static final int DEFAULT_PORT = IsolatedPostgresTestContract.DEFAULT_LOCAL_PORT;
     private static final String H2_URL = "jdbc:h2:mem:doctor_audit_atomicity;DB_CLOSE_DELAY=-1;"
             + "DB_CLOSE_ON_EXIT=FALSE;MODE=PostgreSQL";
     private static final List<String> MIGRATIONS = List.of(
-            "BASELINE", "SCH-02", "DISCO-01", "DISCO-02", "DOC-01", "AI-01", "AI-02", "APPT-CANCEL-01", "BILL-01");
+            "BASELINE", "SCH-02", "DISCO-01", "DISCO-02", "DOC-01", "AI-01", "AI-02", "APPT-CANCEL-01",
+            "BILL-01", "DISCO-03");
 
     private final String database;
     private final long oid;
     private final String user;
     private final String password;
+    private final boolean isolated;
+    private final int port;
+    private final String nonce;
 
-    private PostgresTestTarget(String database, long oid, String user, String password) {
+    private PostgresTestTarget(
+            String database,
+            long oid,
+            String user,
+            String password,
+            boolean isolated,
+            int port,
+            String nonce) {
         this.database = database;
         this.oid = oid;
         this.user = user;
         this.password = password;
+        this.isolated = isolated;
+        this.port = port;
+        this.nonce = nonce;
     }
 
     static boolean enabled(Map<String, String> environment) {
@@ -46,34 +59,32 @@ public final class PostgresTestTarget {
         if (!enabled(environment)) {
             throw new IllegalArgumentException(ENABLED + " must be exactly true");
         }
-        String database = required(environment, DATABASE);
-        if (!database.matches("hms_dev_test_[0-9a-f]{32}")) {
-            throw new IllegalArgumentException(DATABASE + " must match hms_dev_test_[0-9a-f]{32}");
+        Optional<IsolatedPostgresTestContract> isolatedContract =
+                IsolatedPostgresTestContract.resolveOptional(environment, false);
+        if (isolatedContract.isPresent()) {
+            IsolatedPostgresTestContract spec = isolatedContract.get();
+            return new PostgresTestTarget(
+                    spec.database(), spec.oid(), spec.user(), spec.password(), true, spec.port(), spec.nonce());
         }
-        String oidText = required(environment, OID);
-        if (!oidText.matches("[1-9][0-9]{0,9}")) {
-            throw new IllegalArgumentException(OID + " must be a positive decimal OID");
-        }
-        long oid = Long.parseLong(oidText);
-        if (oid > 0xffffffffL || oid == 16560L) {
-            throw new IllegalArgumentException(OID + " is outside the permitted OID range");
-        }
-        if (!(database + ":" + oidText).equals(required(environment, CONFIRM))) {
-            throw new IllegalArgumentException(CONFIRM + " must exactly match the disposable database name and OID");
-        }
-        return new PostgresTestTarget(database, oid, required(environment, USER), required(environment, PASSWORD));
+        IsolatedPostgresTestContract.BaseTarget base = IsolatedPostgresTestContract.parseBaseTarget(environment);
+        return new PostgresTestTarget(
+                base.database(), base.oid(), base.user(), base.password(), false, DEFAULT_PORT, null);
     }
 
-    private static String required(Map<String, String> environment, String key) {
-        String value = environment.get(key);
-        if (value == null || value.isBlank()) {
-            throw new IllegalArgumentException("Required test environment variable is missing: " + key);
-        }
-        return value;
+    boolean isIsolated() {
+        return isolated;
+    }
+
+    int port() {
+        return port;
+    }
+
+    String nonce() {
+        return nonce;
     }
 
     String url() {
-        return "jdbc:postgresql://" + HOST + ":" + PORT + "/" + database;
+        return "jdbc:postgresql://" + HOST + ":" + port + "/" + database;
     }
 
     public static void registerProperties(DynamicPropertyRegistry registry) {
@@ -134,61 +145,11 @@ public final class PostgresTestTarget {
     }
 
     void verify(DataSource dataSource) {
-        try (var connection = dataSource.getConnection()) {
-            connection.setReadOnly(true);
-            connection.setAutoCommit(false);
-            try (var statement = connection.createStatement()) {
-                statement.setQueryTimeout(5);
-                try (var result = statement.executeQuery("""
-                        SELECT pg_catalog.current_database(), d.oid::bigint, current_user, session_user,
-                            pg_catalog.host(pg_catalog.inet_server_addr()), pg_catalog.inet_server_port(),
-                            pg_catalog.current_setting('server_version_num')::integer,
-                            pg_catalog.current_setting('transaction_read_only')
-                        FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()
-                        """)) {
-                    if (!result.next()
-                            || !database.equals(result.getString(1)) || oid != result.getLong(2)
-                            || !user.equals(result.getString(3)) || !user.equals(result.getString(4))
-                            || !HOST.equals(result.getString(5)) || result.getInt(6) != PORT
-                            || result.getInt(7) < 180001 || !"on".equals(result.getString(8))
-                            || result.next()) {
-                        throw new IllegalStateException("PostgreSQL test target identity did not match the explicit opt-in");
-                    }
-                }
-                try (var result = statement.executeQuery("""
-                        SELECT database_name::text, database_oid::bigint, purpose
-                        FROM hms_migration.release_target LIMIT 2
-                        """)) {
-                    if (!result.next() || !database.equals(result.getString(1))
-                            || oid != result.getLong(2) || !"DISPOSABLE_TEST".equals(result.getString(3))
-                            || result.next()) {
-                        throw new IllegalStateException("PostgreSQL test target must have exactly one matching disposable attestation");
-                    }
-                }
-                try (var result = statement.executeQuery("""
-                        SELECT version, migration_id, sha256, catalog_sha256, applied_at IS NOT NULL
-                        FROM hms_migration.migration_ledger ORDER BY version LIMIT 10
-                        """)) {
-                    for (int i = 0; i < MIGRATIONS.size(); i++) {
-                        if (!result.next() || result.getInt(1) != i + 1 || !MIGRATIONS.get(i).equals(result.getString(2))
-                                || !isSha256(result.getString(3)) || !isSha256(result.getString(4))
-                                || !result.getBoolean(5)) {
-                            throw new IllegalStateException("PostgreSQL test target has an incomplete migration ledger");
-                        }
-                    }
-                    if (result.next()) {
-                        throw new IllegalStateException("PostgreSQL test target has unexpected migrations");
-                    }
-                }
-            } finally {
-                connection.rollback();
-            }
-        } catch (SQLException | com.zaxxer.hikari.pool.HikariPool.PoolInitializationException failure) {
-            throw new IllegalStateException("Could not verify the authenticated disposable PostgreSQL test connection");
+        try {
+            IsolatedPostgresTestContract.verifyLiveConnection(
+                    dataSource, database, oid, user, port, isolated, nonce);
+        } catch (DatabaseSafetyException failure) {
+            throw new IllegalStateException(failure.getMessage());
         }
-    }
-
-    private static boolean isSha256(String checksum) {
-        return checksum != null && checksum.matches("[0-9a-f]{64}");
     }
 }

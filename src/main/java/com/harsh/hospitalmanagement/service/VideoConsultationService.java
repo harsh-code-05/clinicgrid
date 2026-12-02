@@ -5,11 +5,14 @@ import com.harsh.hospitalmanagement.entity.Appointment;
 import com.harsh.hospitalmanagement.entity.Doctor;
 import com.harsh.hospitalmanagement.entity.Patient;
 import com.harsh.hospitalmanagement.enums.AppointmentStatus;
+import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.VerificationStatus;
 import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.exception.ResourceNotFoundException;
 import com.harsh.hospitalmanagement.repository.AppointmentRepository;
+import com.harsh.hospitalmanagement.repository.UserRepository;
 import com.harsh.hospitalmanagement.security.LocalAccount;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -29,6 +32,7 @@ import java.util.List;
 public class VideoConsultationService {
 
     private final AppointmentRepository appointmentRepository;
+    private final UserRepository userRepository;
 
     @Value("${hms.webrtc.enabled:false}")
     private boolean webrtcEnabled = false;
@@ -52,7 +56,15 @@ public class VideoConsultationService {
     private long turnTtlSeconds = 3600;
 
     public VideoConsultationService(AppointmentRepository appointmentRepository) {
+        this(appointmentRepository, null);
+    }
+
+    @Autowired
+    public VideoConsultationService(
+            AppointmentRepository appointmentRepository,
+            @Autowired(required = false) UserRepository userRepository) {
         this.appointmentRepository = appointmentRepository;
+        this.userRepository = userRepository;
     }
 
     public boolean isWebrtcEnabled() {
@@ -101,7 +113,10 @@ public class VideoConsultationService {
             throw new ForbiddenException("This appointment is scheduled for in-clinic consultation, not video.");
         }
 
-        boolean isVerified = doctor != null && doctor.getVerificationStatus() == VerificationStatus.VERIFIED;
+        boolean isVerified = doctor != null
+                && doctor.getVerificationStatus() == VerificationStatus.VERIFIED
+                && doctor.getUser() != null
+                && doctor.getUser().getRole() == Role.DOCTOR;
         boolean isConfirmed = appointment.getStatus() == AppointmentStatus.CONFIRMED;
 
         String role = isDoctor ? "DOCTOR" : "PATIENT";
@@ -159,11 +174,22 @@ public class VideoConsultationService {
             throw new ForbiddenException("You are not authorized to participate in this consultation room");
         }
 
+        if (userRepository != null) {
+            Role liveActorRole = userRepository.findRoleById(actor.id()).orElse(null);
+            if ((isDoctor && liveActorRole != Role.DOCTOR)
+                    || (isPatient && liveActorRole != Role.PATIENT)) {
+                throw new ForbiddenException("Your account role is no longer eligible for this consultation room");
+            }
+        }
+
         if (appointment.getConsultationMode() == com.harsh.hospitalmanagement.enums.ConsultationMode.IN_CLINIC) {
             throw new ForbiddenException("This appointment is scheduled for in-clinic consultation, not video.");
         }
 
-        if (doctor == null || doctor.getVerificationStatus() != VerificationStatus.VERIFIED) {
+        if (doctor == null || doctor.getVerificationStatus() != VerificationStatus.VERIFIED
+                || doctor.getUser() == null || doctor.getUser().getRole() != Role.DOCTOR
+                || (userRepository != null && doctor.getUser().getId() != null
+                && userRepository.findRoleById(doctor.getUser().getId()).orElse(null) != Role.DOCTOR)) {
             throw new ForbiddenException("Doctor is not verified. Video room access is locked.");
         }
 
