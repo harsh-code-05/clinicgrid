@@ -125,7 +125,6 @@ export function useWebRTC({ appointmentId, roomDetails, onCallEnded }) {
 
   useEffect(() => {
     if (!roomDetails || roomDetails.canJoin !== true) {
-      setConnectionState('locked');
       return;
     }
 
@@ -318,7 +317,11 @@ export function useWebRTC({ appointmentId, roomDetails, onCallEnded }) {
                 setLocalStream(null);
               }
               if (pcRef.current) {
-                try { pcRef.current.close(); } catch {}
+                try {
+                  pcRef.current.close();
+                } catch {
+                  // Intentional no-op: peer connection close errors must not abort forced termination cleanup.
+                }
                 pcRef.current = null;
               }
               setRemoteStream(null);
@@ -654,7 +657,7 @@ export function useWebRTC({ appointmentId, roomDetails, onCallEnded }) {
     };
   }, [appointmentId, roomDetails, cleanup]);
 
-  const effectiveConnectionState = (roomDetails && !roomDetails.canJoin) ? 'locked' : connectionState;
+  const effectiveConnectionState = (!roomDetails || roomDetails.canJoin !== true) ? 'locked' : connectionState;
 
   return {
     localStream,

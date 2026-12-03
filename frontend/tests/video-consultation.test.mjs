@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { transformWithOxc } from 'vite';
 import { SignalingClient, resolveSignalingUrl } from '../src/api/signalingClient.js';
 
 class MockWebSocket {
@@ -1730,5 +1731,347 @@ test('useWebRTC hook - Doctor verification revocation error immediately halts me
   assert.equal(patHarness.getConnectionState(), 'failed', 'Connection state must remain terminally failed after socket close');
 
   patHarness.unmount();
+});
+
+test('useWebRTC hook - missing or non-boolean roomDetails derives locked without spawning media or sockets, and resets cleanly from connected session', async () => {
+  MockHookRTCPeerConnection.instances = [];
+  const harness = createHookHarness();
+
+  const nullRes = harness.render({ appointmentId: 44, roomDetails: null });
+  assert.equal(nullRes.connectionState, 'locked');
+  assert.equal(nullRes.localStream, null);
+  assert.equal(harness.activeSockets.length, 0);
+  assert.equal(MockHookRTCPeerConnection.instances.length, 0);
+
+  const nonBooleanRes = harness.render({ appointmentId: 44, roomDetails: { canJoin: 'true' } });
+  assert.equal(nonBooleanRes.connectionState, 'locked');
+  assert.equal(harness.activeSockets.length, 0);
+
+  // Transition to joinable session and verify connection becomes active
+  harness.render({ appointmentId: 44, roomDetails: { canJoin: true, userRole: 'PATIENT', userName: 'Alice' } });
+  await new Promise((r) => setTimeout(r, 50));
+  const ws = harness.getLatestSocket();
+  assert.ok(ws);
+  ws.simulateServerMessage('CONNECTED\nversion:1.2\n\n\0');
+  await new Promise((r) => setTimeout(r, 20));
+  const pc = MockHookRTCPeerConnection.instances[MockHookRTCPeerConnection.instances.length - 1];
+  pc.connectionState = 'connected';
+  if (pc.onconnectionstatechange) pc.onconnectionstatechange();
+
+  const connectedRes = harness.render({ appointmentId: 44, roomDetails: { canJoin: true, userRole: 'PATIENT', userName: 'Alice' } });
+  assert.equal(connectedRes.connectionState, 'connected');
+
+  // Transition back to null roomDetails -> immediately locked on render, prior session cleaned up
+  const lockedAgainRes = harness.render({ appointmentId: 45, roomDetails: null });
+  assert.equal(lockedAgainRes.connectionState, 'locked');
+  assert.equal(pc.signalingState, 'closed');
+  assert.equal(harness.getSignalingClient().manualClose, true);
+
+  harness.unmount();
+});
+
+test('useWebRTC hook - forced termination ignores pc.close() failure and completes failed-state cleanup', async () => {
+  MockHookRTCPeerConnection.instances = [];
+  const harness = createHookHarness();
+  harness.render({ appointmentId: 88, roomDetails: { canJoin: true, userRole: 'PATIENT', userName: 'Alice' } });
+
+  await new Promise((r) => setTimeout(r, 50));
+  const ws = harness.getLatestSocket();
+  ws.simulateServerMessage('CONNECTED\nversion:1.2\n\n\0');
+  await new Promise((r) => setTimeout(r, 20));
+
+  const pc = MockHookRTCPeerConnection.instances[MockHookRTCPeerConnection.instances.length - 1];
+  pc.close = () => {
+    throw new Error('Synthetic close failure');
+  };
+
+  ws.simulateServerMessage('ERROR\nmessage:Doctor verification is pending.\n\n\0');
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(harness.getConnectionState(), 'failed');
+  assert.equal(harness.hooks[0]?.value, null);
+  assert.equal(harness.hooks[1]?.value, null);
+  assert.equal(harness.getSignalingClient().manualClose, true);
+
+  harness.unmount();
+});
+
+async function createVideoRoomModalHarness({ apiGet, useWebRTCImpl }) {
+  const modalSrc = readFileSync(new URL('../src/components/VideoRoomModal.jsx', import.meta.url), 'utf8')
+    .replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];?\r?\n?/gm, '')
+    .replace(/^import\s+['"][^'"]+['"];?\r?\n?/gm, '')
+    .replace('export function VideoRoomModal', 'function VideoRoomModal');
+
+  const { code } = await transformWithOxc(
+    modalSrc,
+    'VideoRoomModal.jsx',
+    { jsx: { runtime: 'classic', pragma: 'h', pragmaFrag: 'Fragment' } },
+  );
+
+  const hooks = [];
+  let hookSignature = null;
+  let cursor = 0;
+  let pendingEffects = [];
+  let scheduledRender = false;
+  let latestTree = null;
+  let lastProps = null;
+  let isMounted = true;
+  const webRtcCalls = [];
+
+  function sameDeps(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    return a.every((v, i) => Object.is(v, b[i]));
+  }
+
+  function recordHook(kind) {
+    const idx = cursor++;
+    if (!hookSignature) return idx;
+    assert.equal(hookSignature[idx], kind, `Hook order changed at index ${idx}: expected ${hookSignature[idx]}, got ${kind}`);
+    return idx;
+  }
+
+  function scheduleRerender() {
+    if (!isMounted || scheduledRender) return;
+    scheduledRender = true;
+    queueMicrotask(() => {
+      scheduledRender = false;
+      if (isMounted && lastProps) render(lastProps);
+    });
+  }
+
+  const context = vm.createContext({
+    h(type, props, ...children) {
+      return { type, props: props ?? {}, children };
+    },
+    Fragment: Symbol('Fragment'),
+    api: { get: apiGet },
+    useWebRTC(arg) {
+      const idx = cursor;
+      webRtcCalls.push({ ...arg });
+      const res = useWebRTCImpl(arg);
+      if (!hookSignature) {
+        context.__innerHookCount = cursor - idx;
+      }
+      return res;
+    },
+    useState(init) {
+      const idx = recordHook('state');
+      if (!hooks[idx]) {
+        hooks[idx] = { value: typeof init === 'function' ? init() : init };
+      }
+      const cell = hooks[idx];
+      return [
+        cell.value,
+        (next) => {
+          const resolved = typeof next === 'function' ? next(cell.value) : next;
+          if (!Object.is(cell.value, resolved)) {
+            cell.value = resolved;
+            scheduleRerender();
+          }
+        },
+      ];
+    },
+    useRef(init) {
+      const idx = recordHook('ref');
+      if (!hooks[idx]) hooks[idx] = { current: init };
+      return hooks[idx];
+    },
+    useEffect(effect, deps) {
+      const idx = recordHook('effect');
+      if (!hooks[idx] || !sameDeps(hooks[idx].deps, deps)) {
+        const prevCleanup = hooks[idx]?.cleanup;
+        hooks[idx] = { deps };
+        pendingEffects.push(() => {
+          if (prevCleanup) prevCleanup();
+          const cl = effect();
+          if (typeof cl === 'function') hooks[idx].cleanup = cl;
+        });
+      }
+    },
+    Number,
+    Boolean,
+    Object,
+  });
+
+  const VideoRoomModal = vm.runInContext(code + '\nVideoRoomModal;', context);
+
+  function render(props) {
+    lastProps = props;
+    const seenKinds = [];
+    const origUseState = context.useState;
+    const origUseRef = context.useRef;
+    const origUseEffect = context.useEffect;
+    if (!hookSignature) {
+      context.useState = (init) => { seenKinds.push('state'); return origUseState(init); };
+      context.useRef = (init) => { seenKinds.push('ref'); return origUseRef(init); };
+      context.useEffect = (e, d) => { seenKinds.push('effect'); return origUseEffect(e, d); };
+    }
+
+    cursor = 0;
+    pendingEffects = [];
+    latestTree = VideoRoomModal(props);
+    if (!hookSignature) {
+      hookSignature = seenKinds;
+      context.useState = origUseState;
+      context.useRef = origUseRef;
+      context.useEffect = origUseEffect;
+    } else {
+      assert.equal(cursor, hookSignature.length, 'Total hook count changed between renders');
+    }
+
+    const effects = [...pendingEffects];
+    pendingEffects = [];
+    effects.forEach((fn) => fn());
+    return latestTree;
+  }
+
+  function unmount() {
+    isMounted = false;
+    hooks.forEach((cell) => {
+      if (cell?.cleanup) cell.cleanup();
+    });
+  }
+
+  function treeText(node = latestTree) {
+    if (Array.isArray(node)) return node.map(treeText).join('');
+    if (node && typeof node === 'object') return treeText(node.children);
+    return node == null || typeof node === 'boolean' ? '' : String(node);
+  }
+
+  return {
+    render,
+    unmount,
+    treeText,
+    webRtcCalls,
+    getLatestTree: () => latestTree,
+  };
+}
+
+test('VideoRoomModal - switching appointmentId clears stale room state synchronously and ignores out-of-order responses', async () => {
+  const pending = new Map();
+  const requests = [];
+  const harness = await createVideoRoomModalHarness({
+    apiGet: (url) => {
+      requests.push(url);
+      let resolve;
+      let reject;
+      const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+      pending.set(url, { resolve, reject });
+      return promise;
+    },
+    useWebRTCImpl: ({ roomDetails }) => ({
+      localStream: null,
+      remoteStream: null,
+      connectionState: !roomDetails || roomDetails.canJoin !== true ? 'locked' : 'waiting_for_peer',
+      isMuted: false,
+      isVideoOff: false,
+      peerMediaState: { isAudioMuted: false, isVideoOff: false },
+      error: null,
+      toggleMute: () => {},
+      toggleVideo: () => {},
+      endCall: () => {},
+    }),
+  });
+
+  harness.render({ appointmentId: 17, onClose: () => {} });
+  assert.match(harness.treeText(), /Accessing secure video consultation room #17/);
+  assert.deepEqual(requests, ['/appointments/17/video-room']);
+
+  pending.get('/appointments/17/video-room').resolve({
+    data: { appointmentId: 17, canJoin: true, peerName: 'Dr. Seventeen', userRole: 'PATIENT' },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(harness.treeText(), /Dr\. Seventeen/);
+
+  // Rapid switch 17 -> 18 -> 19 while responses resolve out of order
+  harness.render({ appointmentId: 18, onClose: () => {} });
+  assert.doesNotMatch(harness.treeText(), /Dr\. Seventeen/, 'Must immediately clear stale room details when switching appointmentId');
+  assert.match(harness.treeText(), /Accessing secure video consultation room #18/);
+  assert.equal(harness.webRtcCalls[harness.webRtcCalls.length - 1].roomDetails, null);
+
+  harness.render({ appointmentId: 19, onClose: () => {} });
+  assert.match(harness.treeText(), /Accessing secure video consultation room #19/);
+
+  // Late response for 18 resolves AFTER switching to 19 -> must be ignored
+  pending.get('/appointments/18/video-room').resolve({
+    data: { appointmentId: 18, canJoin: true, peerName: 'Dr. Eighteen', userRole: 'PATIENT' },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.doesNotMatch(harness.treeText(), /Dr\. Eighteen/);
+  assert.match(harness.treeText(), /Accessing secure video consultation room #19/);
+
+  pending.get('/appointments/19/video-room').resolve({
+    data: { appointmentId: 19, canJoin: true, peerName: 'Dr. Nineteen', userRole: 'PATIENT' },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(harness.treeText(), /Dr\. Nineteen/);
+  assert.match(harness.treeText(), /Video Consultation #19/);
+
+  harness.unmount();
+});
+
+test('VideoRoomModal - A->B->A switch clears cached A state, handles fetch errors, and cleans up on unmount', async () => {
+  const pending = new Map();
+  let nextSeq = 0;
+  const harness = await createVideoRoomModalHarness({
+    apiGet: (url) => {
+      const id = ++nextSeq;
+      let resolve;
+      let reject;
+      const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+      pending.set(`${url}#${id}`, { resolve, reject });
+      return promise;
+    },
+    useWebRTCImpl: ({ roomDetails }) => ({
+      localStream: null,
+      remoteStream: null,
+      connectionState: !roomDetails || roomDetails.canJoin !== true ? 'locked' : 'waiting_for_peer',
+      isMuted: false,
+      isVideoOff: false,
+      peerMediaState: { isAudioMuted: false, isVideoOff: false },
+      error: null,
+      toggleMute: () => {},
+      toggleVideo: () => {},
+      endCall: () => {},
+    }),
+  });
+
+  // Load 17 cleanly
+  harness.render({ appointmentId: 17, onClose: () => {} });
+  pending.get('/appointments/17/video-room#1').resolve({
+    data: { appointmentId: 17, canJoin: true, peerName: 'Cached Seventeen', userRole: 'PATIENT' },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(harness.treeText(), /Cached Seventeen/);
+
+  // Switch 17 -> 18, wait microtask cleanup, then bounce back 18 -> 17
+  harness.render({ appointmentId: 18, onClose: () => {} });
+  await new Promise((r) => setTimeout(r, 5));
+  harness.render({ appointmentId: 17, onClose: () => {} });
+  assert.doesNotMatch(harness.treeText(), /Cached Seventeen/, 'Returning to previously loaded appointment must not show cleared stale state');
+  assert.match(harness.treeText(), /Accessing secure video consultation room #17/);
+
+  // Mismatched appointmentId payload locks cleanly instead of spinning forever
+  pending.get('/appointments/17/video-room#3').resolve({
+    data: { appointmentId: 999, canJoin: true, peerName: 'Wrong Room', userRole: 'PATIENT' },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(harness.treeText(), /Consultation Room Locked/);
+  assert.doesNotMatch(harness.treeText(), /Wrong Room/);
+
+  // Switch to 20 -> error state, then unmount with pending 21 resolves cleanly without resurrection
+  harness.render({ appointmentId: 20, onClose: () => {} });
+  pending.get('/appointments/20/video-room#4').reject(new Error('Room denied by server'));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(harness.treeText(), /Room Access Denied/);
+  assert.match(harness.treeText(), /Room denied by server/);
+
+  harness.render({ appointmentId: 21, onClose: () => {} });
+  harness.unmount();
+  pending.get('/appointments/21/video-room#5').resolve({
+    data: { appointmentId: 21, canJoin: true, peerName: 'After Unmount', userRole: 'PATIENT' },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.doesNotMatch(harness.treeText(), /After Unmount/);
 });
 
