@@ -17,7 +17,9 @@ import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorVerificationHistoryRepository;
 import com.harsh.hospitalmanagement.security.LocalAccount;
+import com.harsh.hospitalmanagement.storage.DocumentKey;
 import com.harsh.hospitalmanagement.storage.DocumentStorage;
+import com.harsh.hospitalmanagement.storage.VerificationImageValidator;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -35,6 +37,13 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import javax.imageio.ImageIO;
+import javax.imageio.stream.MemoryCacheImageOutputStream;
+import java.awt.Color;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -44,6 +53,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.when;
 
 @DataJpaTest(properties = "spring.jpa.hibernate.ddl-auto=create-drop", showSql = false)
 @AutoConfigureTestDatabase(connection = EmbeddedDatabaseConnection.H2,
@@ -132,7 +142,7 @@ class DoctorApprovalEnforcementIntegrationTest {
                 .isInstanceOf(ForbiddenException.class)
                 .hasMessage("Doctor application must be approved before appointment slots can be generated");
 
-        // Verification transition to VERIFIED is blocked while application is PENDING
+        // Verification approval with missing storage evidence fails closed without promoting the PENDING application
         String version = transactions.execute(ignored -> {
             Doctor doc = entityManager.find(Doctor.class, fixture.doctorId());
             doc.setVerificationStatus(VerificationStatus.UNDER_REVIEW);
@@ -142,7 +152,10 @@ class DoctorApprovalEnforcementIntegrationTest {
         assertThatThrownBy(() -> doctorVerificationService.transition(
                 fixture.doctorId(), VerificationStatus.VERIFIED, null, version, adminAuth))
                 .isInstanceOf(ConflictException.class)
-                .hasMessage("Doctor application must be approved before verification approval");
+                .hasMessage("Verification document file is missing from storage");
+        assertThat(transactions.<ApplicationStatus>execute(ignored ->
+                entityManager.find(DoctorApplication.class, fixture.applicationId()).getStatus()))
+                .isEqualTo(ApplicationStatus.PENDING);
 
         // Rejecting the application blocks even draft clinic setup and any further verification submissions
         doctorApplicationService.rejectApplication(fixture.applicationId(), "Incomplete registration", fixture.adminUserId());
@@ -207,6 +220,87 @@ class DoctorApprovalEnforcementIntegrationTest {
                 videoAvailabilityRequest(legacy.doctorId(), LocalDate.now().plusDays(9)), legacyDoctorAccount, false);
         assertThat(created.getId()).isNotNull();
         assertThat(appointmentSlotService.generateSlots(created.getId(), legacyDoctorAccount, false)).hasSize(2);
+    }
+
+    @Test
+    void adminVerificationApprovalAtomicallyPromotesPendingApplicationAndUnlocksScheduling() throws IOException {
+        TransactionTemplate transactions = new TransactionTemplate(transactionManager);
+        WorkflowFixture fixture = transactions.execute(ignored -> createFixture(ApplicationStatus.PENDING));
+
+        var validator = new VerificationImageValidator();
+        byte[] pngBytes = createPngBytes();
+        var validated = validator.validate("image/png", new ByteArrayInputStream(pngBytes));
+
+        transactions.execute(ignored -> {
+            Doctor doc = entityManager.find(Doctor.class, fixture.doctorId());
+            doc.setVerificationStatus(VerificationStatus.UNDER_REVIEW);
+            entityManager.createQuery("DELETE FROM DoctorVerificationDocument d WHERE d.doctor.id = :docId")
+                    .setParameter("docId", fixture.doctorId())
+                    .executeUpdate();
+            UUID idProofId = UUID.randomUUID();
+            UUID qualId = UUID.randomUUID();
+            String idKey = "verification/" + doc.getId() + "/id-proof/" + idProofId;
+            String qualKey = "verification/" + doc.getId() + "/qualification/" + qualId;
+            doc.setIdProofDocumentPath(idKey);
+            doc.setQualificationDocumentPath(qualKey);
+            entityManager.persist(new DoctorVerificationDocument(
+                    idProofId, doc, VerificationDocumentKind.ID_PROOF, idKey,
+                    validated.contentType(), validated.size(), validated.sha256Hex(), Instant.now()));
+            entityManager.persist(new DoctorVerificationDocument(
+                    qualId, doc, VerificationDocumentKind.QUALIFICATION, qualKey,
+                    validated.contentType(), validated.size(), validated.sha256Hex(), Instant.now()));
+            return null;
+        });
+
+        Doctor docSnapshot = transactions.execute(ignored -> entityManager.find(Doctor.class, fixture.doctorId()));
+        DocumentKey idKeyParsed = DocumentKey.parse(docSnapshot.getIdProofDocumentPath());
+        DocumentKey qualKeyParsed = DocumentKey.parse(docSnapshot.getQualificationDocumentPath());
+        when(documentStorage.exists(idKeyParsed)).thenReturn(true);
+        when(documentStorage.exists(qualKeyParsed)).thenReturn(true);
+        when(documentStorage.read(idKeyParsed)).thenAnswer(ignored ->
+                new DocumentStorage.ReadDocument("image/png", "id.png", validated.copyBytes()));
+        when(documentStorage.read(qualKeyParsed)).thenAnswer(ignored ->
+                new DocumentStorage.ReadDocument("image/png", "qual.png", validated.copyBytes()));
+
+        LocalAccount doctorAccount = new LocalAccount(fixture.doctorUserId(), fixture.doctorEmail());
+        LocalAccount adminAccount = new LocalAccount(fixture.adminUserId(), fixture.adminEmail());
+        Authentication adminAuth = auth(adminAccount, Role.ADMIN);
+
+        String reviewVersion = transactions.execute(ignored -> {
+            Doctor doc = entityManager.find(Doctor.class, fixture.doctorId());
+            return DoctorVerificationService.computeReviewVersion(
+                    doc, historyRepository.findByDoctor_IdOrderByOccurredAtDescIdDesc(fixture.doctorId()));
+        });
+
+        VerificationStatus resultingStatus = doctorVerificationService.transition(
+                fixture.doctorId(), VerificationStatus.VERIFIED, null, reviewVersion, adminAuth);
+        assertThat(resultingStatus).isEqualTo(VerificationStatus.VERIFIED);
+
+        transactions.execute(ignored -> {
+            DoctorApplication app = entityManager.find(DoctorApplication.class, fixture.applicationId());
+            Doctor doc = entityManager.find(Doctor.class, fixture.doctorId());
+            assertThat(doc.getVerificationStatus()).isEqualTo(VerificationStatus.VERIFIED);
+            assertThat(app.getStatus()).isEqualTo(ApplicationStatus.APPROVED);
+            assertThat(app.getReviewedAt()).isNotNull();
+            assertThat(app.getReviewedBy().getId()).isEqualTo(fixture.adminUserId());
+            assertThat(applicationRepository.isEligibleForDoctorOperations(fixture.doctorUserId())).isTrue();
+            return null;
+        });
+
+        var created = doctorAvailabilityService.createAvailability(
+                videoAvailabilityRequest(fixture.doctorId(), LocalDate.now().plusDays(11)), doctorAccount, false);
+        assertThat(created.getId()).isNotNull();
+        assertThat(appointmentSlotService.generateSlots(created.getId(), doctorAccount, false)).hasSize(2);
+    }
+
+    private static byte[] createPngBytes() throws IOException {
+        var image = new BufferedImage(8, 8, BufferedImage.TYPE_INT_RGB);
+        image.setRGB(2, 2, Color.BLUE.getRGB());
+        var bytes = new ByteArrayOutputStream();
+        try (var stream = new MemoryCacheImageOutputStream(bytes)) {
+            ImageIO.write(image, "png", stream);
+        }
+        return bytes.toByteArray();
     }
 
     private DoctorAvailabilityRequest videoAvailabilityRequest(Long doctorId, LocalDate date) {

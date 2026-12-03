@@ -6,6 +6,7 @@ import com.harsh.hospitalmanagement.entity.AppointmentSlot;
 import com.harsh.hospitalmanagement.entity.Doctor;
 import com.harsh.hospitalmanagement.entity.DoctorApplication;
 import com.harsh.hospitalmanagement.entity.DoctorAvailability;
+import com.harsh.hospitalmanagement.entity.DoctorVerificationDocument;
 import com.harsh.hospitalmanagement.entity.Patient;
 import com.harsh.hospitalmanagement.entity.Specialization;
 import com.harsh.hospitalmanagement.entity.User;
@@ -13,6 +14,7 @@ import com.harsh.hospitalmanagement.enums.ApplicationStatus;
 import com.harsh.hospitalmanagement.enums.ConsultationMode;
 import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.SlotStatus;
+import com.harsh.hospitalmanagement.enums.VerificationDocumentKind;
 import com.harsh.hospitalmanagement.enums.VerificationStatus;
 import com.harsh.hospitalmanagement.exception.BadRequestException;
 import com.harsh.hospitalmanagement.exception.ConflictException;
@@ -20,6 +22,9 @@ import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorVerificationHistoryRepository;
 import com.harsh.hospitalmanagement.security.LocalAccount;
+import com.harsh.hospitalmanagement.storage.DocumentKey;
+import com.harsh.hospitalmanagement.storage.DocumentStorage;
+import com.harsh.hospitalmanagement.storage.VerificationImageValidator;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -41,7 +46,15 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import javax.imageio.ImageIO;
+import javax.imageio.stream.MemoryCacheImageOutputStream;
+import java.awt.Color;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -58,6 +71,7 @@ import java.util.function.Supplier;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.when;
 
 @RequiresDisposablePostgres
 @DataJpaTest(properties = "spring.sql.init.mode=never", showSql = false)
@@ -92,6 +106,9 @@ class DoctorApplicationSecurityPostgresTest {
     @MockitoBean
     private PasswordEncoder passwordEncoder;
 
+    @MockitoBean
+    private DocumentStorage documentStorage;
+
     private final List<CleanupIds> cleanup = new ArrayList<>();
 
     @DynamicPropertySource
@@ -103,6 +120,8 @@ class DoctorApplicationSecurityPostgresTest {
     void removeFixtures() {
         for (CleanupIds ids : cleanup) {
             jdbc.update("DELETE FROM audit_logs WHERE entity_name = 'DoctorApplication' AND entity_id = ?", ids.applicationId());
+            jdbc.update("DELETE FROM doctor_verification_document_events WHERE doctor_id = ?", ids.doctorId());
+            jdbc.update("DELETE FROM doctor_verification_documents WHERE doctor_id = ?", ids.doctorId());
             jdbc.update("DELETE FROM doctor_verification_history WHERE doctor_id = ?", ids.doctorId());
             jdbc.update("DELETE FROM appointments WHERE doctor_id = ? OR patient_id = ?", ids.doctorId(), ids.patientId());
             jdbc.update("DELETE FROM appointment_slots WHERE doctor_id = ?", ids.doctorId());
@@ -154,34 +173,7 @@ class DoctorApplicationSecurityPostgresTest {
             await(v1Started);
             await(v2Started);
 
-            long lockDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            Integer blockedSessions = 0;
-            while (System.nanoTime() < lockDeadline) {
-                blockedSessions = jdbc.queryForObject("""
-                        WITH RECURSIVE blocked(pid) AS (
-                            SELECT a.pid
-                            FROM pg_stat_activity a
-                            WHERE a.datname = current_database()
-                              AND a.pid <> pg_backend_pid()
-                              AND a.state = 'active'
-                              AND a.wait_event_type = 'Lock'
-                              AND ? = ANY(pg_catalog.pg_blocking_pids(a.pid))
-                            UNION
-                            SELECT a.pid
-                            FROM pg_stat_activity a
-                            JOIN blocked b ON b.pid = ANY(pg_catalog.pg_blocking_pids(a.pid))
-                            WHERE a.datname = current_database()
-                              AND a.pid <> pg_backend_pid()
-                              AND a.state = 'active'
-                              AND a.wait_event_type = 'Lock'
-                        )
-                        SELECT COUNT(*) FROM blocked
-                        """, Integer.class, rejectBackendPid.get());
-                if (blockedSessions != null && blockedSessions >= 2) {
-                    break;
-                }
-                Thread.sleep(25);
-            }
+            Integer blockedSessions = countBlockedSessions(rejectBackendPid.get(), 2);
             assertThat(blockedSessions).isGreaterThanOrEqualTo(2);
             assertThrows(TimeoutException.class, () -> bookV1Tx.get(150, TimeUnit.MILLISECONDS),
                     "V1 booking must block on Doctor lock before reading mutable doctor/user state");
@@ -353,6 +345,213 @@ class DoctorApplicationSecurityPostgresTest {
         }
     }
 
+    @Test
+    void verificationApproveLockSerializesAgainstConcurrentApplicationApproveAndRejectWithoutDeadlock() throws Exception {
+        RaceFixture fixture = createVerifiedDocRaceFixture();
+        String reviewVersion = readCommitted(() -> {
+            Doctor doc = entityManager.find(Doctor.class, fixture.doctorId());
+            return DoctorVerificationService.computeReviewVersion(
+                    doc, historyRepository.findByDoctor_IdOrderByOccurredAtDescIdDesc(fixture.doctorId()));
+        });
+        Authentication adminAuth = new UsernamePasswordAuthenticationToken(
+                new LocalAccount.PasswordPrincipal(fixture.admin(), "", Role.ADMIN),
+                null,
+                new LocalAccount.PasswordPrincipal(fixture.admin(), "", Role.ADMIN).getAuthorities());
+
+        CountDownLatch verifyLocked = new CountDownLatch(1);
+        CountDownLatch approveStarted = new CountDownLatch(1);
+        CountDownLatch rejectStarted = new CountDownLatch(1);
+        CountDownLatch allowVerifyCommit = new CountDownLatch(1);
+        var verifyBackendPid = new java.util.concurrent.atomic.AtomicInteger();
+        var executor = Executors.newFixedThreadPool(3);
+
+        try {
+            var verifyTx = executor.submit(() -> readCommitted(() -> {
+                VerificationStatus result = verificationService.transition(
+                        fixture.doctorId(), VerificationStatus.VERIFIED, null, reviewVersion, adminAuth);
+                Integer pid = jdbc.queryForObject("SELECT pg_catalog.pg_backend_pid()", Integer.class);
+                verifyBackendPid.set(pid != null ? pid : 0);
+                verifyLocked.countDown();
+                await(allowVerifyCommit);
+                return result;
+            }));
+            await(verifyLocked);
+            assertThat(verifyBackendPid.get()).isPositive();
+
+            var appApproveTx = executor.submit(() -> readCommitted(() -> {
+                approveStarted.countDown();
+                return applicationService.approveApplication(fixture.applicationId(), fixture.admin().id());
+            }));
+            var appRejectTx = executor.submit(() -> readCommitted(() -> {
+                rejectStarted.countDown();
+                return applicationService.rejectApplication(
+                        fixture.applicationId(), "Concurrent rejection race", fixture.admin().id());
+            }));
+            await(approveStarted);
+            await(rejectStarted);
+
+            Integer blockedSessions = countBlockedSessions(verifyBackendPid.get(), 2);
+            assertThat(blockedSessions).isGreaterThanOrEqualTo(2);
+            assertThrows(TimeoutException.class, () -> appApproveTx.get(150, TimeUnit.MILLISECONDS),
+                    "Concurrent approveApplication must wait on doctor_applications lock held by verification approve");
+            assertThrows(TimeoutException.class, () -> appRejectTx.get(150, TimeUnit.MILLISECONDS),
+                    "Concurrent rejectApplication must wait on doctor_applications lock held by verification approve");
+
+            allowVerifyCommit.countDown();
+            assertThat(verifyTx.get(10, TimeUnit.SECONDS)).isEqualTo(VerificationStatus.VERIFIED);
+
+            assertThatThrownBy(() -> appApproveTx.get(10, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(BadRequestException.class);
+            assertThatThrownBy(() -> appRejectTx.get(10, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(BadRequestException.class);
+
+            readCommitted(() -> {
+                Doctor persistedDoc = entityManager.find(Doctor.class, fixture.doctorId());
+                DoctorApplication persistedApp = entityManager.find(DoctorApplication.class, fixture.applicationId());
+                assertThat(persistedDoc.getVerificationStatus()).isEqualTo(VerificationStatus.VERIFIED);
+                assertThat(persistedApp.getStatus()).isEqualTo(ApplicationStatus.APPROVED);
+                assertThat(persistedApp.getReviewedAt()).isNotNull();
+                assertThat(persistedApp.getReviewedBy().getId()).isEqualTo(fixture.admin().id());
+                return null;
+            });
+        } finally {
+            allowVerifyCommit.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void approveApplicationLockSerializesAgainstConcurrentVerificationToVerifiedWithoutDeadlock() throws Exception {
+        RaceFixture fixture = createVerifiedDocRaceFixture();
+        String reviewVersion = readCommitted(() -> {
+            Doctor doc = entityManager.find(Doctor.class, fixture.doctorId());
+            return DoctorVerificationService.computeReviewVersion(
+                    doc, historyRepository.findByDoctor_IdOrderByOccurredAtDescIdDesc(fixture.doctorId()));
+        });
+        Authentication adminAuth = new UsernamePasswordAuthenticationToken(
+                new LocalAccount.PasswordPrincipal(fixture.admin(), "", Role.ADMIN),
+                null,
+                new LocalAccount.PasswordPrincipal(fixture.admin(), "", Role.ADMIN).getAuthorities());
+
+        CountDownLatch appApproveLocked = new CountDownLatch(1);
+        CountDownLatch verifyStarted = new CountDownLatch(1);
+        CountDownLatch allowAppApproveCommit = new CountDownLatch(1);
+        var executor = Executors.newFixedThreadPool(2);
+
+        try {
+            var appApproveTx = executor.submit(() -> readCommitted(() -> {
+                DoctorApplication approved = applicationService.approveApplication(
+                        fixture.applicationId(), fixture.admin().id());
+                appApproveLocked.countDown();
+                await(allowAppApproveCommit);
+                return approved.getStatus();
+            }));
+            await(appApproveLocked);
+
+            var verifyTx = executor.submit(() -> readCommitted(() -> {
+                verifyStarted.countDown();
+                return verificationService.transition(
+                        fixture.doctorId(), VerificationStatus.VERIFIED, null, reviewVersion, adminAuth);
+            }));
+            await(verifyStarted);
+            assertThrows(TimeoutException.class, () -> verifyTx.get(250, TimeUnit.MILLISECONDS),
+                    "Verification approve must serialize on doctor_applications lock held by approveApplication");
+
+            allowAppApproveCommit.countDown();
+            assertThat(appApproveTx.get(10, TimeUnit.SECONDS)).isEqualTo(ApplicationStatus.APPROVED);
+            assertThat(verifyTx.get(10, TimeUnit.SECONDS)).isEqualTo(VerificationStatus.VERIFIED);
+
+            readCommitted(() -> {
+                Doctor persistedDoc = entityManager.find(Doctor.class, fixture.doctorId());
+                DoctorApplication persistedApp = entityManager.find(DoctorApplication.class, fixture.applicationId());
+                assertThat(persistedDoc.getVerificationStatus()).isEqualTo(VerificationStatus.VERIFIED);
+                assertThat(persistedApp.getStatus()).isEqualTo(ApplicationStatus.APPROVED);
+                return null;
+            });
+        } finally {
+            allowAppApproveCommit.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void verificationApprovalFailureRollsBackBothDoctorAndApplicationOnPostgres() throws Exception {
+        RaceFixture fixture = createVerifiedDocRaceFixture();
+        Doctor docSnapshot = readCommitted(() -> entityManager.find(Doctor.class, fixture.doctorId()));
+        DocumentKey qualKey = DocumentKey.parse(docSnapshot.getQualificationDocumentPath());
+        when(documentStorage.exists(qualKey)).thenReturn(false);
+
+        String reviewVersion = readCommitted(() -> DoctorVerificationService.computeReviewVersion(
+                docSnapshot, historyRepository.findByDoctor_IdOrderByOccurredAtDescIdDesc(fixture.doctorId())));
+        Authentication adminAuth = new UsernamePasswordAuthenticationToken(
+                new LocalAccount.PasswordPrincipal(fixture.admin(), "", Role.ADMIN),
+                null,
+                new LocalAccount.PasswordPrincipal(fixture.admin(), "", Role.ADMIN).getAuthorities());
+
+        assertThatThrownBy(() -> verificationService.transition(
+                fixture.doctorId(), VerificationStatus.VERIFIED, null, reviewVersion, adminAuth))
+                .isInstanceOf(ConflictException.class)
+                .hasMessage("Verification document file is missing from storage");
+
+        readCommitted(() -> {
+            Doctor persistedDoc = entityManager.find(Doctor.class, fixture.doctorId());
+            DoctorApplication persistedApp = entityManager.find(DoctorApplication.class, fixture.applicationId());
+            assertThat(persistedDoc.getVerificationStatus()).isEqualTo(VerificationStatus.UNDER_REVIEW);
+            assertThat(persistedApp.getStatus()).isEqualTo(ApplicationStatus.PENDING);
+            assertThat(persistedApp.getReviewedAt()).isNull();
+            assertThat(persistedApp.getReviewedBy()).isNull();
+            assertThat(historyRepository.findByDoctor_IdOrderByOccurredAtDescIdDesc(fixture.doctorId())).isEmpty();
+            return null;
+        });
+    }
+
+    private RaceFixture createVerifiedDocRaceFixture() throws IOException {
+        RaceFixture fixture = createRaceFixture(VerificationStatus.UNDER_REVIEW);
+        var validator = new VerificationImageValidator();
+        byte[] pngBytes = createPngBytes();
+        var validated = validator.validate("image/png", new ByteArrayInputStream(pngBytes));
+
+        readCommitted(() -> {
+            Doctor doc = entityManager.find(Doctor.class, fixture.doctorId());
+            DocumentKey idKey = new DocumentKey(doc.getId(), DoctorVerificationService.DocumentKind.ID_PROOF, UUID.randomUUID());
+            DocumentKey qualKey = new DocumentKey(doc.getId(), DoctorVerificationService.DocumentKind.QUALIFICATION, UUID.randomUUID());
+            doc.setIdProofDocumentPath(idKey.toString());
+            doc.setQualificationDocumentPath(qualKey.toString());
+            entityManager.persist(new DoctorVerificationDocument(
+                    idKey.version(), doc, VerificationDocumentKind.ID_PROOF, idKey.toString(),
+                    validated.contentType(), validated.size(), validated.sha256Hex(), Instant.now()));
+            entityManager.persist(new DoctorVerificationDocument(
+                    qualKey.version(), doc, VerificationDocumentKind.QUALIFICATION, qualKey.toString(),
+                    validated.contentType(), validated.size(), validated.sha256Hex(), Instant.now()));
+            return null;
+        });
+
+        Doctor docSnapshot = readCommitted(() -> entityManager.find(Doctor.class, fixture.doctorId()));
+        DocumentKey idKey = DocumentKey.parse(docSnapshot.getIdProofDocumentPath());
+        DocumentKey qualKey = DocumentKey.parse(docSnapshot.getQualificationDocumentPath());
+        when(documentStorage.exists(idKey)).thenReturn(true);
+        when(documentStorage.exists(qualKey)).thenReturn(true);
+        when(documentStorage.read(idKey)).thenAnswer(ignored ->
+                new DocumentStorage.ReadDocument("image/png", "id.png", validated.copyBytes()));
+        when(documentStorage.read(qualKey)).thenAnswer(ignored ->
+                new DocumentStorage.ReadDocument("image/png", "qual.png", validated.copyBytes()));
+        return fixture;
+    }
+
+    private static byte[] createPngBytes() throws IOException {
+        var image = new BufferedImage(8, 8, BufferedImage.TYPE_INT_RGB);
+        image.setRGB(1, 1, Color.BLUE.getRGB());
+        var bytes = new ByteArrayOutputStream();
+        try (var stream = new MemoryCacheImageOutputStream(bytes)) {
+            ImageIO.write(image, "png", stream);
+        }
+        return bytes.toByteArray();
+    }
+
     private RaceFixture createRaceFixture(VerificationStatus initialVerification) {
         return readCommitted(() -> {
             String suffix = UUID.randomUUID().toString();
@@ -440,6 +639,38 @@ class DoctorApplicationSecurityPostgresTest {
         u.setRole(role);
         entityManager.persist(u);
         return u;
+    }
+
+    private Integer countBlockedSessions(int blockingPid, int expectedCount) throws InterruptedException {
+        long lockDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        Integer blockedSessions = 0;
+        while (System.nanoTime() < lockDeadline) {
+            blockedSessions = jdbc.queryForObject("""
+                    WITH RECURSIVE blocked(pid) AS (
+                        SELECT a.pid
+                        FROM pg_stat_activity a
+                        WHERE a.datname = current_database()
+                          AND a.pid <> pg_backend_pid()
+                          AND a.state = 'active'
+                          AND a.wait_event_type = 'Lock'
+                          AND ? = ANY(pg_catalog.pg_blocking_pids(a.pid))
+                        UNION
+                        SELECT a.pid
+                        FROM pg_stat_activity a
+                        JOIN blocked b ON b.pid = ANY(pg_catalog.pg_blocking_pids(a.pid))
+                        WHERE a.datname = current_database()
+                          AND a.pid <> pg_backend_pid()
+                          AND a.state = 'active'
+                          AND a.wait_event_type = 'Lock'
+                    )
+                    SELECT COUNT(*) FROM blocked
+                    """, Integer.class, blockingPid);
+            if (blockedSessions != null && blockedSessions >= expectedCount) {
+                break;
+            }
+            Thread.sleep(25);
+        }
+        return blockedSessions;
     }
 
     private <T> T readCommitted(Supplier<T> work) {

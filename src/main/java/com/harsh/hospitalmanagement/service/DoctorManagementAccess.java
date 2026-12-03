@@ -77,6 +77,26 @@ class DoctorManagementAccess {
         return doctorUserId;
     }
 
+    long requireAdminAndDoctorUserId(long doctorId, Authentication authentication) {
+        LocalAccount actorAccount = LocalAccount.require(authentication);
+        BooleanSupplier activeSessionCheck = ActorRoleGuard.resolveRequestSessionGuard(actorAccount, revocationRegistry);
+        ActorRoleGuard.requireActiveSession(activeSessionCheck);
+        Role role = requireDoctorOrAdminRole(actorAccount.id(), authentication);
+        if (role != Role.ADMIN) {
+            throw new ForbiddenException("This actor cannot make that verification decision");
+        }
+        return doctors.findUserIdById(doctorId)
+                .orElseThrow(() -> new ResourceNotFoundException("Doctor not found"));
+    }
+
+    Role requireLiveDoctorAccountRole(Long doctorUserId) {
+        if (doctorUserId == null) {
+            return null;
+        }
+        users.findByIdForUpdate(doctorUserId);
+        return users.findRoleById(doctorUserId).orElse(null);
+    }
+
     private Access requireManager(Long doctorId, Authentication authentication, boolean lockDoctor) {
         LocalAccount actorAccount = LocalAccount.require(authentication);
         long actorId = actorAccount.id();

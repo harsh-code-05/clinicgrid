@@ -4,8 +4,10 @@ import com.harsh.hospitalmanagement.dto.DoctorVerificationQueueItemResponse;
 import com.harsh.hospitalmanagement.dto.DoctorVerificationQueueResponse;
 import com.harsh.hospitalmanagement.dto.DoctorVerificationResponse;
 import com.harsh.hospitalmanagement.entity.Doctor;
+import com.harsh.hospitalmanagement.entity.DoctorApplication;
 import com.harsh.hospitalmanagement.entity.DoctorVerificationDocument;
 import com.harsh.hospitalmanagement.entity.DoctorVerificationHistory;
+import com.harsh.hospitalmanagement.enums.ApplicationStatus;
 import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.VerificationActorRole;
 import com.harsh.hospitalmanagement.enums.VerificationDocumentKind;
@@ -36,6 +38,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.Year;
 import java.util.Collection;
 import java.util.Comparator;
@@ -245,6 +248,21 @@ public class DoctorVerificationService {
 
     public VerificationStatus transition(Long doctorId, VerificationStatus next, String notes,
                                          String expectedReviewVersion, Authentication authentication) {
+        DoctorApplication lockedApplication = null;
+        Long preLockDoctorUserId = null;
+        if (next == VerificationStatus.VERIFIED) {
+            preLockDoctorUserId = access.requireAdminAndDoctorUserId(doctorId, authentication);
+            if (expectedReviewVersion == null || expectedReviewVersion.isBlank()) {
+                throw new BadRequestException("Review version is required");
+            }
+            Long applicationId = applications.findIdByUserId(preLockDoctorUserId).orElse(null);
+            if (applicationId != null) {
+                // Match DoctorApplicationService lock order (doctor_applications -> doctors -> users)
+                // to prevent AB-BA deadlocks with concurrent application approval/rejection.
+                lockedApplication = applications.findByIdForUpdate(applicationId).orElse(null);
+            }
+        }
+
         var manager = access.requireManager(doctorId, authentication);
         Doctor doctor = manager.doctor();
         VerificationStatus previous = doctor.getVerificationStatus();
@@ -301,14 +319,31 @@ public class DoctorVerificationService {
             if (doctor.getUser() == null || doctor.getUser().getId() == null) {
                 throw new ConflictException("Doctor user account is required for verification");
             }
-            if (!applications.isNotRejectedApplication(doctor.getUser().getId())) {
+            Long doctorUserId = doctor.getUser().getId();
+            if (next == VerificationStatus.VERIFIED && !Objects.equals(doctorUserId, preLockDoctorUserId)) {
+                throw new ConflictException("Doctor account identity changed during verification approval");
+            }
+            boolean rejected = lockedApplication != null
+                    ? lockedApplication.getStatus() == ApplicationStatus.REJECTED
+                    : false;
+            if (rejected || !applications.isNotRejectedApplication(doctorUserId)) {
                 throw new ConflictException("Rejected doctor application cannot undergo verification");
             }
             if (next == VerificationStatus.VERIFIED) {
-                if (doctor.getUser().getRole() != Role.DOCTOR) {
+                if (doctor.getUser().getRole() != Role.DOCTOR
+                        || access.requireLiveDoctorAccountRole(doctorUserId) != Role.DOCTOR) {
                     throw new ForbiddenException("Doctor role is required before verification approval");
                 }
-                if (!applications.isEligibleForDoctorOperations(doctor.getUser().getId())) {
+                if (lockedApplication != null) {
+                    if (lockedApplication.getUser() == null
+                            || !Objects.equals(lockedApplication.getUser().getId(), doctorUserId)) {
+                        throw new ConflictException("Doctor application does not match doctor account");
+                    }
+                    if (lockedApplication.getStatus() != ApplicationStatus.PENDING
+                            && lockedApplication.getStatus() != ApplicationStatus.APPROVED) {
+                        throw new ConflictException("Doctor application must be approved before verification approval");
+                    }
+                } else if (!applications.isEligibleForDoctorOperations(doctorUserId)) {
                     throw new ConflictException("Doctor application must be approved before verification approval");
                 }
             }
@@ -316,6 +351,15 @@ public class DoctorVerificationService {
 
         if (next == VerificationStatus.SUBMITTED || next == VerificationStatus.VERIFIED) {
             verifyEvidenceCatalogAndStorage(doctor);
+        }
+
+        if (next == VerificationStatus.VERIFIED
+                && lockedApplication != null
+                && lockedApplication.getStatus() == ApplicationStatus.PENDING) {
+            lockedApplication.setStatus(ApplicationStatus.APPROVED);
+            lockedApplication.setReviewedAt(LocalDateTime.now());
+            lockedApplication.setReviewedBy(manager.actor());
+            applications.save(lockedApplication);
         }
 
         doctor.setVerificationStatus(next);

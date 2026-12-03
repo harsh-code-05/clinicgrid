@@ -1,9 +1,11 @@
 package com.harsh.hospitalmanagement.service;
 
 import com.harsh.hospitalmanagement.entity.Doctor;
+import com.harsh.hospitalmanagement.entity.DoctorApplication;
 import com.harsh.hospitalmanagement.entity.DoctorVerificationDocument;
 import com.harsh.hospitalmanagement.entity.DoctorVerificationHistory;
 import com.harsh.hospitalmanagement.entity.User;
+import com.harsh.hospitalmanagement.enums.ApplicationStatus;
 import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.VerificationActorRole;
 import com.harsh.hospitalmanagement.enums.VerificationDocumentKind;
@@ -27,6 +29,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.core.Authentication;
@@ -51,6 +54,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -111,6 +115,9 @@ class DoctorVerificationServiceTest {
 
         lenient().when(access.requireManager(DOCTOR_ID, authentication))
                 .thenReturn(new DoctorManagementAccess.Access(doctor, actor));
+        lenient().when(access.requireAdminAndDoctorUserId(DOCTOR_ID, authentication)).thenReturn(420L);
+        lenient().when(access.requireLiveDoctorAccountRole(420L)).thenReturn(Role.DOCTOR);
+        lenient().when(applications.findIdByUserId(420L)).thenReturn(Optional.empty());
         lenient().when(applications.isNotRejectedApplication(420L)).thenReturn(true);
         lenient().when(applications.isEligibleForDoctorOperations(420L)).thenReturn(true);
         lenient().when(documents.findByDoctorIdAndDocumentKindAndRetiredAtIsNull(DOCTOR_ID, VerificationDocumentKind.ID_PROOF))
@@ -299,31 +306,93 @@ class DoctorVerificationServiceTest {
     }
 
     @Test
+    void verificationApprovalPromotesPendingApplicationAtomicallyFollowingLockOrder() {
+        doctor.setVerificationStatus(VerificationStatus.UNDER_REVIEW);
+        actor.setId(900L);
+        actor.setRole(Role.ADMIN);
+        when(history.findByDoctor_IdOrderByOccurredAtDescIdDesc(DOCTOR_ID)).thenReturn(List.of());
+        String version = DoctorVerificationService.computeReviewVersion(doctor, List.of());
+
+        DoctorApplication pendingApp = new DoctorApplication();
+        pendingApp.setId(77L);
+        pendingApp.setUser(doctor.getUser());
+        pendingApp.setStatus(ApplicationStatus.PENDING);
+
+        when(applications.findIdByUserId(420L)).thenReturn(Optional.of(77L));
+        when(applications.findByIdForUpdate(77L)).thenReturn(Optional.of(pendingApp));
+
+        assertThat(service.transition(DOCTOR_ID, VerificationStatus.VERIFIED, null, version, authentication))
+                .isEqualTo(VerificationStatus.VERIFIED);
+
+        assertThat(doctor.getVerificationStatus()).isEqualTo(VerificationStatus.VERIFIED);
+        assertThat(pendingApp.getStatus()).isEqualTo(ApplicationStatus.APPROVED);
+        assertThat(pendingApp.getReviewedAt()).isNotNull();
+        assertThat(pendingApp.getReviewedBy()).isSameAs(actor);
+        verify(applications).save(pendingApp);
+        verify(history).save(any(DoctorVerificationHistory.class));
+
+        InOrder order = inOrder(access, applications);
+        order.verify(access).requireAdminAndDoctorUserId(DOCTOR_ID, authentication);
+        order.verify(applications).findIdByUserId(420L);
+        order.verify(applications).findByIdForUpdate(77L);
+        order.verify(access).requireManager(DOCTOR_ID, authentication);
+        order.verify(access).requireLiveDoctorAccountRole(420L);
+        order.verify(applications).save(pendingApp);
+    }
+
+    @Test
     void verificationApprovalFailsClosedWhenApplicationPendingOrRejectedOrRoleNotDoctor() {
         doctor.setVerificationStatus(VerificationStatus.UNDER_REVIEW);
         actor.setRole(Role.ADMIN);
         when(history.findByDoctor_IdOrderByOccurredAtDescIdDesc(DOCTOR_ID)).thenReturn(List.of());
         String version = DoctorVerificationService.computeReviewVersion(doctor, List.of());
 
+        // Without a lockable DoctorApplication row, unapproved eligibility check still fails closed
+        when(applications.findIdByUserId(420L)).thenReturn(Optional.empty());
         when(applications.isEligibleForDoctorOperations(420L)).thenReturn(false);
         assertThatThrownBy(() -> service.transition(
                 DOCTOR_ID, VerificationStatus.VERIFIED, null, version, authentication))
                 .isInstanceOf(ConflictException.class)
                 .hasMessage("Doctor application must be approved before verification approval");
 
+        // With a PENDING DoctorApplication row, role != DOCTOR must still block without approving the application
+        DoctorApplication pendingApp = new DoctorApplication();
+        pendingApp.setId(88L);
+        pendingApp.setUser(doctor.getUser());
+        pendingApp.setStatus(ApplicationStatus.PENDING);
+        when(applications.findIdByUserId(420L)).thenReturn(Optional.of(88L));
+        when(applications.findByIdForUpdate(88L)).thenReturn(Optional.of(pendingApp));
+
         doctor.getUser().setRole(Role.PATIENT);
         assertThatThrownBy(() -> service.transition(
                 DOCTOR_ID, VerificationStatus.VERIFIED, null, version, authentication))
                 .isInstanceOf(com.harsh.hospitalmanagement.exception.ForbiddenException.class)
                 .hasMessage("Doctor role is required before verification approval");
+        assertThat(pendingApp.getStatus()).isEqualTo(ApplicationStatus.PENDING);
+        assertThat(pendingApp.getReviewedAt()).isNull();
 
         doctor.getUser().setRole(Role.DOCTOR);
+        when(access.requireLiveDoctorAccountRole(420L)).thenReturn(Role.PATIENT);
+        assertThatThrownBy(() -> service.transition(
+                DOCTOR_ID, VerificationStatus.VERIFIED, null, version, authentication))
+                .isInstanceOf(com.harsh.hospitalmanagement.exception.ForbiddenException.class)
+                .hasMessage("Doctor role is required before verification approval");
+        assertThat(pendingApp.getStatus()).isEqualTo(ApplicationStatus.PENDING);
+
+        pendingApp.setStatus(ApplicationStatus.REJECTED);
+        assertThatThrownBy(() -> service.transition(
+                DOCTOR_ID, VerificationStatus.VERIFIED, null, version, authentication))
+                .isInstanceOf(ConflictException.class)
+                .hasMessage("Rejected doctor application cannot undergo verification");
+
+        when(applications.findIdByUserId(420L)).thenReturn(Optional.empty());
         when(applications.isNotRejectedApplication(420L)).thenReturn(false);
         assertThatThrownBy(() -> service.transition(
                 DOCTOR_ID, VerificationStatus.VERIFIED, null, version, authentication))
                 .isInstanceOf(ConflictException.class)
                 .hasMessage("Rejected doctor application cannot undergo verification");
         assertThat(doctor.getVerificationStatus()).isEqualTo(VerificationStatus.UNDER_REVIEW);
+        verify(applications, never()).save(any());
     }
 
     private static byte[] createPngBytes() throws IOException {

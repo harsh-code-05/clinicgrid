@@ -1725,3 +1725,105 @@ test('AdminVerificationPanel: approve button is enabled when 2 documents are pre
   assert.equal(approveBtn.props.disabled, false, 'Approve button must be enabled when documents are present and storage is available');
   unmount();
 });
+
+test('non-stale HTTP 409 from Approve displays backend message beside Review Decision bar and survives dossier refresh', async () => {
+  let approveAttempt = 0;
+  let status = 'UNDER_REVIEW';
+  let refreshCount = 0;
+
+  const { render, unmount, revokedUrls } = await setupAdminPanel({
+    apiHandlers: {
+      get: async (url) => {
+        if (url === '/admin/doctor-verifications') {
+          return {
+            status: 200,
+            headers: JSON_HEADERS,
+            data: {
+              items: [makeQueueItem(903, { status })],
+              page: 0,
+              size: 10,
+              totalElements: 1,
+              totalPages: 1,
+              hasPrevious: false,
+              hasNext: false,
+            },
+          };
+        }
+        if (url === '/doctors/903/verification') {
+          refreshCount += 1;
+          return { status: 200, headers: JSON_HEADERS, data: makeDetails(903, { status, reviewVersion: 'rev-903' }) };
+        }
+        if (url === '/doctors/903/verification/documents') {
+          return { status: 200, headers: JSON_HEADERS, data: makeDocs(903) };
+        }
+        if (url === '/doctors/903/verification/documents/id-proof') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'image/png' },
+            data: new Blob([PNG_BYTES], { type: 'image/png' }),
+          };
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      },
+      post: async (url, body) => {
+        if (url === '/doctors/903/verification/approve') {
+          assert.deepEqual(JSON.parse(JSON.stringify(body)), { reviewVersion: 'rev-903' });
+          approveAttempt += 1;
+          if (approveAttempt === 1) {
+            const err = new Error('Conflict');
+            err.response = {
+              status: 409,
+              data: { status: 409, message: 'Doctor application must be approved before verification approval' },
+            };
+            throw err;
+          }
+          status = 'VERIFIED';
+          return { status: 204, data: null };
+        }
+        throw new Error(`Unexpected POST ${url}`);
+      },
+    },
+  });
+
+  let tree = await render();
+  await nodes(tree).find((n) => n.type === 'button' && text(n).includes('Review Dossier')).props.onClick();
+  tree = await render();
+
+  // Open preview so we also verify 409 revokes preview without hiding the error
+  nodes(tree).find((n) => n.type === 'button' && text(n).includes('Preview ID Proof')).props.onClick();
+  tree = await render();
+
+  await nodes(tree).find((n) => n.type === 'button' && text(n).includes('Approve Verification')).props.onClick();
+  tree = await render();
+
+  assert.equal(revokedUrls.length, 1);
+  assert.ok(refreshCount >= 2, '409 must trigger dossier refresh');
+
+  // Verify the backend 409 message is rendered INSIDE the Review Decision box beside the action bar
+  const reviewDecisionBox = nodes(tree).find(
+    (n) =>
+      n.type === 'div'
+      && String(n.props?.className || '').includes('verification-doc-box')
+      && text(n).includes('Review Decision')
+      && text(n).includes('Approve Verification'),
+  );
+  assert.ok(reviewDecisionBox, 'Review Decision box must remain rendered');
+
+  const errorBanner = nodes(reviewDecisionBox).find(
+    (n) => n.props?.role === 'alert' && n.props?.['data-testid'] === 'admin-decision-error',
+  );
+  assert.ok(errorBanner, 'Decision error alert must render inside the Review Decision card beside the action buttons');
+  assert.match(text(errorBanner), /Doctor application must be approved before verification approval/);
+
+  // Clicking Approve again once backend succeeds refreshes status to VERIFIED and clears the error
+  await nodes(tree).find((n) => n.type === 'button' && text(n).includes('Approve Verification')).props.onClick();
+  tree = await render();
+
+  assert.match(text(tree), /has been marked VERIFIED/);
+  assert.equal(
+    nodes(tree).find((n) => n.props?.['data-testid'] === 'admin-decision-error'),
+    undefined,
+    'Decision error must clear after successful approval',
+  );
+  unmount();
+});
