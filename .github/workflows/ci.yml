@@ -53,6 +53,7 @@ jobs:
           cache: maven
 
       - name: Ensure PostgreSQL client tools
+        id: pg_client
         run: |
           if ! command -v psql >/dev/null 2>&1 || ! command -v pg_isready >/dev/null 2>&1; then
             sudo apt-get update
@@ -124,7 +125,7 @@ jobs:
             $guardSql | psql -X -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p $port -U postgres -d postgres
             if ($LASTEXITCODE -ne 0) { throw 'Failed to seed maintenance guard nonce' }
 
-            $psqlBin = (Get-Command psql -CommandType Application).Source
+            $psqlBin = (Get-Command psql -CommandType Application | Select-Object -First 1).Source
             $env:HMS_MIGRATION_PASSWORD = $pw
             & ./scripts/bootstrap-disposable-dev-db.ps1 `
               -DatabaseName $dbName `
@@ -162,6 +163,7 @@ jobs:
           }
 
       - name: Run isolated ReleaseAttestationPostgresPoolingTest fixture
+        if: ${{ !cancelled() && steps.pg_client.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -254,7 +256,10 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install frontend dependencies
-        run: npm ci
+        timeout-minutes: 5
+        env:
+          NODE_OPTIONS: --dns-result-order=ipv4first
+        run: npm ci --no-audit --no-fund --loglevel=info --fetch-retries=2 --fetch-retry-mintimeout=5000 --fetch-retry-maxtimeout=15000
 
       - name: Run frontend tests
         run: npm test
