@@ -2,6 +2,11 @@ name: ClinicGrid CI
 
 on:
   pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
     branches:
       - release/phase-2c-deployment
   push:
@@ -256,6 +261,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install frontend dependencies
+        id: install_deps
         timeout-minutes: 5
         env:
           NODE_OPTIONS: --dns-result-order=ipv4first
@@ -265,9 +271,11 @@ jobs:
         run: npm test
 
       - name: Run ESLint
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' }}
         run: npm run lint
 
       - name: Build production Vite bundle
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' }}
         env:
           VITE_API_BASE_URL: https://api.clinicgrid.tech/api
         run: npm run build
