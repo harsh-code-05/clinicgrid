@@ -28,14 +28,9 @@ import com.harsh.hospitalmanagement.security.LocalAccount;
 import com.harsh.hospitalmanagement.storage.DocumentKey;
 import com.harsh.hospitalmanagement.storage.DocumentStorage;
 import com.harsh.hospitalmanagement.storage.MasterKeyProvider;
+import com.harsh.hospitalmanagement.storage.TestDocumentStorage;
 import com.harsh.hospitalmanagement.storage.VerificationImageValidator;
 import com.harsh.hospitalmanagement.storage.VerificationImageValidator.ValidatedImage;
-import com.sun.jna.platform.win32.Advapi32;
-import com.sun.jna.platform.win32.Advapi32Util;
-import com.sun.jna.platform.win32.Kernel32;
-import com.sun.jna.platform.win32.Kernel32Util;
-import com.sun.jna.platform.win32.WinNT;
-import static com.sun.jna.platform.win32.AccCtrl.SE_OBJECT_TYPE.SE_FILE_OBJECT;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -124,9 +119,9 @@ class DoctorVerificationDocumentServicePostgresTest {
         DocumentStorage documentStorage() throws IOException {
             if (testStorageRoot == null) {
                 Path base = Files.createTempDirectory("hms-test-docs-");
-                testStorageRoot = protectedDirectory(base.resolve("documents"));
+                testStorageRoot = TestDocumentStorage.createProtectedDirectory(base.resolve("documents"));
             }
-            return DocumentStorage.createFilesystemStorage(testStorageRoot, testMasterKeyProvider, UUID::randomUUID);
+            return TestDocumentStorage.createFilesystemStorage(testStorageRoot, testMasterKeyProvider, UUID::randomUUID);
         }
     }
 
@@ -532,7 +527,7 @@ class DoctorVerificationDocumentServicePostgresTest {
 
         byte[] fileBytes = Files.readAllBytes(filePath);
         fileBytes[fileBytes.length - 1] ^= 0xFF; // Corrupt AES-GCM authentication tag
-        Files.write(filePath, fileBytes);
+        TestDocumentStorage.writeProtectedFile(filePath, fileBytes);
 
         // Reading tampered file must fail closed
         assertThatThrownBy(() -> service.readDocument(
@@ -783,7 +778,7 @@ class DoctorVerificationDocumentServicePostgresTest {
                 .satisfies(ex -> assertThat(ex.getMessage()).doesNotContain(doc.getStorageKey()));
 
         // Restore file, corrupt catalog checksum -> DocumentIntegrityException without leaking key/checksum
-        Files.write(filePath, savedEncrypted);
+        TestDocumentStorage.writeProtectedFile(filePath, savedEncrypted);
         String wrongChecksum = "0".repeat(64);
         jdbc.update("UPDATE doctor_verification_documents SET checksum = ? WHERE id = ?", wrongChecksum, doc.getId());
 
@@ -863,32 +858,5 @@ class DoctorVerificationDocumentServicePostgresTest {
             cipher.init(Cipher.UNWRAP_MODE, masterKey);
             return cipher.unwrap(wrappedKey, "AES", Cipher.SECRET_KEY).getEncoded();
         }
-    }
-
-    private static Path protectedDirectory(Path path) throws IOException {
-        Files.createDirectories(path);
-        var token = new WinNT.HANDLEByReference();
-        if (!Advapi32.INSTANCE.OpenProcessToken(Kernel32.INSTANCE.GetCurrentProcess(), WinNT.TOKEN_QUERY, token)) {
-            throw new IOException("Failed to open current process token");
-        }
-        try {
-            var sid = new WinNT.PSID(Advapi32Util.getTokenAccount(token.getValue()).sid);
-            var acl = new WinNT.ACL(1024);
-            if (!Advapi32.INSTANCE.InitializeAcl(acl, 1024, WinNT.ACL_REVISION)) {
-                throw new IOException("Failed to initialize ACL");
-            }
-            if (!Advapi32.INSTANCE.AddAccessAllowedAceEx(acl, WinNT.ACL_REVISION,
-                    WinNT.OBJECT_INHERIT_ACE | WinNT.CONTAINER_INHERIT_ACE, WinNT.FILE_ALL_ACCESS, sid)) {
-                throw new IOException("Failed to add ACE");
-            }
-            if (Advapi32.INSTANCE.SetNamedSecurityInfo(path.toString(), SE_FILE_OBJECT,
-                    WinNT.DACL_SECURITY_INFORMATION | WinNT.PROTECTED_DACL_SECURITY_INFORMATION,
-                    null, null, acl.getPointer(), null) != 0) {
-                throw new IOException("Failed to set security info");
-            }
-        } finally {
-            Kernel32Util.closeHandleRef(token);
-        }
-        return path;
     }
 }

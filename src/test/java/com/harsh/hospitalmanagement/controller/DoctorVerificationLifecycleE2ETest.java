@@ -20,6 +20,7 @@ import com.harsh.hospitalmanagement.security.LocalAccount;
 import com.harsh.hospitalmanagement.service.DoctorVerificationService.DocumentKind;
 import com.harsh.hospitalmanagement.storage.DocumentStorage;
 import com.harsh.hospitalmanagement.storage.MasterKeyProvider;
+import com.harsh.hospitalmanagement.storage.TestDocumentStorage;
 import com.jayway.jsonpath.JsonPath;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -92,10 +93,10 @@ class DoctorVerificationLifecycleE2ETest {
         DocumentStorage documentStorage() throws IOException {
             if (testStorageRoot == null) {
                 Path temp = Files.createTempDirectory("hms-e2e-docs-");
-                com.harsh.hospitalmanagement.storage.MultipartStagingManager.setRestrictedWindowsDacl(temp);
-                testStorageRoot = com.harsh.hospitalmanagement.storage.WindowsDocumentStorageTest.protectedDirectory(temp.resolve("documents"));
+                TestDocumentStorage.createProtectedDirectory(temp);
+                testStorageRoot = TestDocumentStorage.createProtectedDirectory(temp.resolve("documents"));
             }
-            return DocumentStorage.createFilesystemStorage(
+            return TestDocumentStorage.createFilesystemStorage(
                     testStorageRoot,
                     new EphemeralKeyProvider(1),
                     UUID::randomUUID

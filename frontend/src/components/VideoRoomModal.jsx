@@ -3,45 +3,50 @@ import api from '../api/axios';
 import { useWebRTC } from '../hooks/useWebRTC';
 import './VideoRoomModal.css';
 
+const EMPTY_ROOM_STATE = {
+  appointmentId: undefined,
+  roomDetails: null,
+  fetchError: null,
+};
+
 export function VideoRoomModal({ appointmentId, onClose }) {
-  const [roomDetails, setRoomDetails] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [fetchError, setFetchError] = useState(null);
+  const [roomState, setRoomState] = useState(EMPTY_ROOM_STATE);
 
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
 
+  const isCurrentAppointment = Boolean(appointmentId) && Object.is(roomState.appointmentId, appointmentId);
+  const roomDetails = isCurrentAppointment ? roomState.roomDetails : null;
+  const fetchError = isCurrentAppointment ? roomState.fetchError : null;
+  const loading = Boolean(appointmentId) && !isCurrentAppointment;
+
   useEffect(() => {
+    if (!appointmentId) {
+      return undefined;
+    }
+
     let active = true;
-    setRoomDetails(null);
-    setFetchError(null);
 
     async function loadRoom() {
       try {
-        setLoading(true);
         const res = await api.get(`/appointments/${appointmentId}/video-room`);
-        if (active) {
-          if (res.data?.appointmentId && Number(res.data.appointmentId) !== Number(appointmentId)) {
-            return;
-          }
-          setRoomDetails(res.data);
-          setFetchError(null);
+        if (!active) return;
+        if (res.data?.appointmentId && Number(res.data.appointmentId) !== Number(appointmentId)) {
+          setRoomState({ appointmentId, roomDetails: null, fetchError: null });
+          return;
         }
+        setRoomState({ appointmentId, roomDetails: res.data, fetchError: null });
       } catch (err) {
-        if (active) {
-          const msg = err.response?.data?.message || err.message || 'Failed to load video consultation room.';
-          setFetchError(msg);
-        }
-      } finally {
-        if (active) setLoading(false);
+        if (!active) return;
+        const msg = err.response?.data?.message || err.message || 'Failed to load video consultation room.';
+        setRoomState({ appointmentId, roomDetails: null, fetchError: msg });
       }
     }
 
     loadRoom();
     return () => {
       active = false;
-      setRoomDetails(null);
-      setFetchError(null);
+      setRoomState((prev) => (prev === EMPTY_ROOM_STATE ? prev : EMPTY_ROOM_STATE));
     };
   }, [appointmentId]);
 
