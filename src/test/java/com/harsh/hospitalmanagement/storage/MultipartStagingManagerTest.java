@@ -747,4 +747,49 @@ class MultipartStagingManagerTest {
             process.destroy();
         }
     }
+
+    @Test
+    void validateStagingDirectoryFailsInsideGitWorktreeRegularFile(@TempDir Path tempDir) throws IOException {
+        isolateTempRoot(tempDir);
+        Files.writeString(tempDir.resolve(".git"), "gitdir: ../.git/worktrees/feature\n");
+        Path staging = tempDir.resolve("staging");
+
+        MultipartStagingManager manager = new MultipartStagingManager(staging);
+        assertThatThrownBy(manager::validateStagingDirectory)
+                .isInstanceOf(DocumentStorageUnavailableException.class)
+                .hasMessageContaining("Git checkout");
+    }
+
+    @Test
+    void validateStagingDirectoryFailsWhenTargetIsUnderRegularFile(@TempDir Path tempDir) throws IOException {
+        isolateTempRoot(tempDir);
+        Path regularFile = tempDir.resolve("some-file.txt");
+        Files.writeString(regularFile, "hello");
+
+        MultipartStagingManager manager = new MultipartStagingManager(regularFile.resolve("nested"));
+        assertThatThrownBy(manager::validateStagingDirectory)
+                .isInstanceOf(DocumentStorageUnavailableException.class);
+    }
+
+    @Test
+    void validateStagingDirectoryFailsWhenSymbolicLink(@TempDir Path tempDir) throws IOException {
+        isolateTempRoot(tempDir);
+        Path realDir = tempDir.resolve("real-dir");
+        MultipartStagingManager.createRestrictedDirectory(realDir);
+        Path symlink = tempDir.resolve("staging-link");
+        try {
+            Files.createSymbolicLink(symlink, realDir);
+        } catch (UnsupportedOperationException | FileSystemException | SecurityException e) {
+            Assumptions.assumeTrue(false,
+                    "Skipping symlink test: symbolic link creation not supported or requires elevation: " + e.getMessage());
+            return;
+        }
+
+        MultipartStagingManager manager = new MultipartStagingManager(symlink);
+        var failure = assertThatThrownBy(manager::validateStagingDirectory)
+                .isInstanceOf(DocumentStorageUnavailableException.class);
+        if (!Platform.isWindows()) {
+            failure.hasMessageContaining("not a regular directory");
+        }
+    }
 }
