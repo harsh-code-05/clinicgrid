@@ -5,11 +5,14 @@ import com.harsh.hospitalmanagement.dto.DoctorVerificationCredentialsRequest;
 import com.harsh.hospitalmanagement.dto.DoctorVerificationRejectionRequest;
 import com.harsh.hospitalmanagement.dto.DoctorVerificationReviewRequest;
 import com.harsh.hospitalmanagement.entity.Doctor;
+import com.harsh.hospitalmanagement.entity.DoctorApplication;
 import com.harsh.hospitalmanagement.entity.Specialization;
 import com.harsh.hospitalmanagement.entity.User;
+import com.harsh.hospitalmanagement.enums.ApplicationStatus;
 import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.VerificationDocumentKind;
 import com.harsh.hospitalmanagement.enums.VerificationStatus;
+import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
 import com.harsh.hospitalmanagement.repository.DoctorVerificationDocumentEventRepository;
 import com.harsh.hospitalmanagement.repository.DoctorVerificationDocumentRepository;
@@ -53,6 +56,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
+import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
@@ -63,7 +67,9 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -132,12 +138,15 @@ class DoctorVerificationLifecycleE2ETest {
 
     @Autowired private MockMvc mvc;
     @Autowired private DoctorRepository doctors;
+    @Autowired private DoctorApplicationRepository applications;
     @Autowired private UserRepository users;
     @Autowired private SpecializationRepository specializations;
     @Autowired private DoctorVerificationDocumentRepository documents;
     @Autowired private DoctorVerificationDocumentEventRepository events;
     @Autowired private DoctorVerificationHistoryRepository historyRepo;
     @Autowired private DocumentStorage storage;
+
+    private Specialization defaultSpec;
 
     private Doctor doctor1;
     private Doctor doctor2;
@@ -161,15 +170,15 @@ class DoctorVerificationLifecycleE2ETest {
 
         var spec = new Specialization();
         spec.setName("Cardiology-" + UUID.randomUUID());
-        spec = specializations.save(spec);
+        defaultSpec = specializations.save(spec);
 
         doctorUser1 = createUser("dr.alice-" + UUID.randomUUID() + "@hms.local", Role.DOCTOR);
         doctorUser2 = createUser("dr.bob-" + UUID.randomUUID() + "@hms.local", Role.DOCTOR);
         adminUser = createUser("admin-" + UUID.randomUUID() + "@hms.local", Role.ADMIN);
         patientUser = createUser("patient-" + UUID.randomUUID() + "@hms.local", Role.PATIENT);
 
-        doctor1 = createDoctor(doctorUser1, spec, "Alice", "Walker");
-        doctor2 = createDoctor(doctorUser2, spec, "Bob", "Davis");
+        doctor1 = createDoctor(doctorUser1, defaultSpec, "Alice", "Walker");
+        doctor2 = createDoctor(doctorUser2, defaultSpec, "Bob", "Davis");
 
         doctor1Session = createSession(doctorUser1);
         doctor2Session = createSession(doctorUser2);
@@ -455,6 +464,391 @@ class DoctorVerificationLifecycleE2ETest {
         mvc.perform(get("/api/doctors/{id}/verification/documents/id-proof", doctorId)
                         .session(doctor2Session))
                 .andExpect(status().isForbidden());
+    }
+
+    @Test
+    @DisplayName("Self-registered doctor flow: REGISTER -> UPLOAD -> CREDENTIALS -> SUBMIT -> ADMIN REVIEW -> ADMIN APPROVE unlocks discovery and scheduling")
+    void selfRegistrationToApprovalUnlocksDiscoveryAndSchedulingOnlyAfterApprove() throws Exception {
+        String docEmail = "selfreg-" + UUID.randomUUID() + "@hms.local";
+        String registerJson = String.format("""
+                {
+                    "email": "%s",
+                    "password": "Fixture-Password-123",
+                    "firstName": "Meera",
+                    "lastName": "Kulkarni",
+                    "specializationId": %d,
+                    "qualification": "MD",
+                    "experience": 9,
+                    "practiceStateCode": 9,
+                    "practiceDistrictCode": 157
+                }
+                """, docEmail, defaultSpec.getId());
+
+        var regResult = mvc.perform(post("/api/auth/register/doctor")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(registerJson)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.role").value("DOCTOR"))
+                .andExpect(jsonPath("$.verificationStatus").value("UNVERIFIED"))
+                .andReturn();
+
+        long doctorId = ((Number) JsonPath.read(regResult.getResponse().getContentAsString(), "$.doctorId")).longValue();
+        User registeredUser = users.findByEmailIgnoreCase(docEmail).orElseThrow();
+        DoctorApplication initialApp = applications.findByUser_Id(registeredUser.getId()).orElseThrow();
+        assertThat(initialApp.getStatus()).isEqualTo(ApplicationStatus.PENDING);
+        assertThat(initialApp.getReviewedAt()).isNull();
+        assertThat(initialApp.getReviewedBy()).isNull();
+
+        MockHttpSession registeredDocSession = createSession(registeredUser);
+
+        // Configure video consultation fee in draft state so discovery/scheduling depend purely on approval
+        mvc.perform(put("/api/doctors/{id}/video-fee", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"fee\": 500}")
+                        .session(registeredDocSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+
+        // Pending self-registered doctor must NOT be discoverable or able to schedule yet
+        mvc.perform(get("/api/v2/discovery/doctors")
+                        .param("specializationId", String.valueOf(defaultSpec.getId())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(0)));
+
+        String scheduleDate = LocalDate.now().plusDays(5).toString();
+        String availabilityJson = String.format("""
+                {
+                    "doctorId": %d,
+                    "date": "%s",
+                    "startTime": "10:00",
+                    "endTime": "11:00",
+                    "consultationMode": "VIDEO"
+                }
+                """, doctorId, scheduleDate);
+
+        mvc.perform(post("/api/doctor-availability")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(availabilityJson)
+                        .session(registeredDocSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isForbidden());
+
+        // Upload both verification documents and save credentials
+        MockMultipartFile idFile = new MockMultipartFile("file", "id.png", "image/png", syntheticIdProofPng);
+        MockMultipartFile qualFile = new MockMultipartFile("file", "qual.jpg", "image/jpeg", syntheticQualificationJpeg);
+        mvc.perform(multipart("/api/doctors/{id}/verification/documents/id-proof", doctorId)
+                        .file(idFile).session(registeredDocSession).with(csrf().asHeader()))
+                .andExpect(status().isCreated());
+        mvc.perform(multipart("/api/doctors/{id}/verification/documents/qualification", doctorId)
+                        .file(qualFile).session(registeredDocSession).with(csrf().asHeader()))
+                .andExpect(status().isCreated());
+
+        mvc.perform(post("/api/doctors/{id}/verification/credentials", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"registrationNumber\":\"MCI-SELF-101\",\"medicalCouncil\":\"UP Medical Council\",\"registrationYear\":2019}")
+                        .session(registeredDocSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+
+        // Submit -> PENDING application remains locked out of discovery and scheduling
+        mvc.perform(post("/api/doctors/{id}/verification/submit", doctorId)
+                        .session(registeredDocSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+
+        mvc.perform(get("/api/v2/discovery/doctors")
+                        .param("specializationId", String.valueOf(defaultSpec.getId())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(0)));
+        mvc.perform(post("/api/doctor-availability")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(availabilityJson)
+                        .session(registeredDocSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isForbidden());
+
+        // Admin starts review -> still PENDING & UNDER_REVIEW (not discoverable / not schedulable)
+        var submittedDetail = mvc.perform(get("/api/doctors/{id}/verification", doctorId).session(adminSession)).andReturn();
+        String submittedRev = JsonPath.read(submittedDetail.getResponse().getContentAsString(), "$.reviewVersion");
+        mvc.perform(post("/api/doctors/{id}/verification/review", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reviewVersion\":\"" + submittedRev + "\"}")
+                        .session(adminSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+
+        mvc.perform(get("/api/v2/discovery/doctors")
+                        .param("specializationId", String.valueOf(defaultSpec.getId())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(0)));
+        mvc.perform(post("/api/doctor-availability")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(availabilityJson)
+                        .session(registeredDocSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isForbidden());
+
+        var underReviewDetail = mvc.perform(get("/api/doctors/{id}/verification", doctorId).session(adminSession)).andReturn();
+        String underReviewVersion = JsonPath.read(underReviewDetail.getResponse().getContentAsString(), "$.reviewVersion");
+
+        // Negative security checks on /approve while UNDER_REVIEW
+        mvc.perform(post("/api/doctors/{id}/verification/approve", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reviewVersion\":\"" + underReviewVersion + "\"}")
+                        .with(csrf().asHeader()))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(post("/api/doctors/{id}/verification/approve", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reviewVersion\":\"" + underReviewVersion + "\"}")
+                        .session(patientSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isForbidden());
+        mvc.perform(post("/api/doctors/{id}/verification/approve", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reviewVersion\":\"" + underReviewVersion + "\"}")
+                        .session(registeredDocSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isForbidden());
+        mvc.perform(post("/api/doctors/{id}/verification/approve", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reviewVersion\":\"stale-review-token\"}")
+                        .session(adminSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("STALE_REVIEW_VERSION"));
+
+        // Ensure failed approve attempts left both Doctor and DoctorApplication unmodified
+        assertThat(applications.findByUser_Id(registeredUser.getId()).orElseThrow().getStatus())
+                .isEqualTo(ApplicationStatus.PENDING);
+
+        // Authorized Admin Approve succeeds with HTTP 204 and promotes both records atomically
+        mvc.perform(post("/api/doctors/{id}/verification/approve", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reviewVersion\":\"" + underReviewVersion + "\"}")
+                        .session(adminSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+
+        Doctor verifiedDoctor = doctors.findById(doctorId).orElseThrow();
+        assertThat(verifiedDoctor.getVerificationStatus()).isEqualTo(VerificationStatus.VERIFIED);
+
+        DoctorApplication approvedApp = applications.findByUser_Id(registeredUser.getId()).orElseThrow();
+        assertThat(approvedApp.getStatus()).isEqualTo(ApplicationStatus.APPROVED);
+        assertThat(approvedApp.getReviewedAt()).isNotNull();
+        assertThat(approvedApp.getReviewedBy().getId()).isEqualTo(adminUser.getId());
+
+        var entries = historyRepo.findByDoctor_IdOrderByOccurredAtDescIdDesc(doctorId);
+        assertThat(entries).hasSize(3);
+        assertThat(entries.get(0).getPreviousStatus()).isEqualTo(VerificationStatus.UNDER_REVIEW);
+        assertThat(entries.get(0).getNewStatus()).isEqualTo(VerificationStatus.VERIFIED);
+        assertThat(entries.get(1).getNewStatus()).isEqualTo(VerificationStatus.UNDER_REVIEW);
+        assertThat(entries.get(2).getNewStatus()).isEqualTo(VerificationStatus.SUBMITTED);
+
+        // Discovery and scheduling unlock immediately after unified approval
+        mvc.perform(get("/api/v2/discovery/doctors")
+                        .param("specializationId", String.valueOf(defaultSpec.getId())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].doctorId").value(doctorId));
+
+        mvc.perform(post("/api/doctor-availability")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(availabilityJson)
+                        .session(registeredDocSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    @DisplayName("Self-registered resubmission: UNDER_REVIEW -> REJECTED -> RESUBMIT -> REVIEW -> APPROVE succeeds and preserves history")
+    void selfRegisteredDoctorResubmissionAfterRejectionEventuallyApproves() throws Exception {
+        String docEmail = "resubmit-" + UUID.randomUUID() + "@hms.local";
+        String registerJson = String.format("""
+                {
+                    "email": "%s",
+                    "password": "Fixture-Password-123",
+                    "firstName": "Rohan",
+                    "lastName": "Deshmukh",
+                    "specializationId": %d,
+                    "qualification": "MBBS, MD",
+                    "experience": 5,
+                    "practiceStateCode": 27,
+                    "practiceDistrictCode": 490
+                }
+                """, docEmail, defaultSpec.getId());
+
+        var regResult = mvc.perform(post("/api/auth/register/doctor")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(registerJson)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long doctorId = ((Number) JsonPath.read(regResult.getResponse().getContentAsString(), "$.doctorId")).longValue();
+        User registeredUser = users.findByEmailIgnoreCase(docEmail).orElseThrow();
+        MockHttpSession docSession = createSession(registeredUser);
+
+        MockMultipartFile idFile = new MockMultipartFile("file", "id.png", "image/png", syntheticIdProofPng);
+        MockMultipartFile qualFile = new MockMultipartFile("file", "qual.jpg", "image/jpeg", syntheticQualificationJpeg);
+        mvc.perform(multipart("/api/doctors/{id}/verification/documents/id-proof", doctorId)
+                        .file(idFile).session(docSession).with(csrf().asHeader()))
+                .andExpect(status().isCreated());
+        mvc.perform(multipart("/api/doctors/{id}/verification/documents/qualification", doctorId)
+                        .file(qualFile).session(docSession).with(csrf().asHeader()))
+                .andExpect(status().isCreated());
+        mvc.perform(post("/api/doctors/{id}/verification/credentials", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"registrationNumber\":\"MCI-RE-55\",\"medicalCouncil\":\"Maharashtra Council\",\"registrationYear\":2020}")
+                        .session(docSession)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+        mvc.perform(post("/api/doctors/{id}/verification/submit", doctorId)
+                        .session(docSession).with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+
+        String submittedVersion = JsonPath.read(
+                mvc.perform(get("/api/doctors/{id}/verification", doctorId).session(adminSession))
+                        .andReturn().getResponse().getContentAsString(),
+                "$.reviewVersion");
+        mvc.perform(post("/api/doctors/{id}/verification/review", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reviewVersion\":\"" + submittedVersion + "\"}")
+                        .session(adminSession).with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+
+        String underReviewVer1 = JsonPath.read(
+                mvc.perform(get("/api/doctors/{id}/verification", doctorId).session(adminSession))
+                        .andReturn().getResponse().getContentAsString(),
+                "$.reviewVersion");
+        mvc.perform(post("/api/doctors/{id}/verification/reject", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"ID scan cut off\",\"reviewVersion\":\"" + underReviewVer1 + "\"}")
+                        .session(adminSession).with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+
+        assertThat(applications.findByUser_Id(registeredUser.getId()).orElseThrow().getStatus())
+                .isEqualTo(ApplicationStatus.PENDING);
+
+        // Doctor uploads clearer document, resubmits -> Admin starts review -> Admin approves
+        MockMultipartFile clearId = new MockMultipartFile("file", "clear-id.png", "image/png", createSyntheticImage("png", Color.ORANGE));
+        mvc.perform(multipart("/api/doctors/{id}/verification/documents/id-proof", doctorId)
+                        .file(clearId).session(docSession).with(csrf().asHeader()))
+                .andExpect(status().isCreated());
+        mvc.perform(post("/api/doctors/{id}/verification/submit", doctorId)
+                        .session(docSession).with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+
+        String resubmittedVer = JsonPath.read(
+                mvc.perform(get("/api/doctors/{id}/verification", doctorId).session(adminSession))
+                        .andReturn().getResponse().getContentAsString(),
+                "$.reviewVersion");
+        mvc.perform(post("/api/doctors/{id}/verification/review", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reviewVersion\":\"" + resubmittedVer + "\"}")
+                        .session(adminSession).with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+
+        String underReviewVer2 = JsonPath.read(
+                mvc.perform(get("/api/doctors/{id}/verification", doctorId).session(adminSession))
+                        .andReturn().getResponse().getContentAsString(),
+                "$.reviewVersion");
+        mvc.perform(post("/api/doctors/{id}/verification/approve", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reviewVersion\":\"" + underReviewVer2 + "\"}")
+                        .session(adminSession).with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+
+        assertThat(doctors.findById(doctorId).orElseThrow().getVerificationStatus())
+                .isEqualTo(VerificationStatus.VERIFIED);
+        DoctorApplication approvedApp = applications.findByUser_Id(registeredUser.getId()).orElseThrow();
+        assertThat(approvedApp.getStatus()).isEqualTo(ApplicationStatus.APPROVED);
+        assertThat(approvedApp.getReviewedBy().getId()).isEqualTo(adminUser.getId());
+
+        var historyEntries = historyRepo.findByDoctor_IdOrderByOccurredAtDescIdDesc(doctorId);
+        assertThat(historyEntries).hasSize(6);
+        assertThat(historyEntries.get(0).getNewStatus()).isEqualTo(VerificationStatus.VERIFIED);
+        assertThat(historyEntries).anyMatch(entry ->
+                entry.getNewStatus() == VerificationStatus.REJECTED && "ID scan cut off".equals(entry.getNotes()));
+    }
+
+    @Test
+    @DisplayName("Permanently rejected DoctorApplication blocks approval with HTTP 409")
+    void rejectedApplicationBlocksVerificationApproval() throws Exception {
+        String docEmail = "apprej-" + UUID.randomUUID() + "@hms.local";
+        String registerJson = String.format("""
+                {
+                    "email": "%s",
+                    "password": "Fixture-Password-123",
+                    "firstName": "Kiran",
+                    "lastName": "Patel",
+                    "specializationId": %d,
+                    "qualification": "MBBS",
+                    "experience": 4,
+                    "practiceStateCode": 9,
+                    "practiceDistrictCode": 157
+                }
+                """, docEmail, defaultSpec.getId());
+
+        var regResult = mvc.perform(post("/api/auth/register/doctor")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(registerJson)
+                        .with(csrf().asHeader()))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long doctorId = ((Number) JsonPath.read(regResult.getResponse().getContentAsString(), "$.doctorId")).longValue();
+        User registeredUser = users.findByEmailIgnoreCase(docEmail).orElseThrow();
+        long applicationId = applications.findByUser_Id(registeredUser.getId()).orElseThrow().getId();
+        MockHttpSession docSession = createSession(registeredUser);
+
+        MockMultipartFile idFile = new MockMultipartFile("file", "id.png", "image/png", syntheticIdProofPng);
+        MockMultipartFile qualFile = new MockMultipartFile("file", "qual.jpg", "image/jpeg", syntheticQualificationJpeg);
+        mvc.perform(multipart("/api/doctors/{id}/verification/documents/id-proof", doctorId)
+                        .file(idFile).session(docSession).with(csrf().asHeader()))
+                .andExpect(status().isCreated());
+        mvc.perform(multipart("/api/doctors/{id}/verification/documents/qualification", doctorId)
+                        .file(qualFile).session(docSession).with(csrf().asHeader()))
+                .andExpect(status().isCreated());
+        mvc.perform(post("/api/doctors/{id}/verification/credentials", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"registrationNumber\":\"MCI-REJ-77\",\"medicalCouncil\":\"Medical Council\",\"registrationYear\":2021}")
+                        .session(docSession).with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+        mvc.perform(post("/api/doctors/{id}/verification/submit", doctorId)
+                        .session(docSession).with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+        String subVer = JsonPath.read(
+                mvc.perform(get("/api/doctors/{id}/verification", doctorId).session(adminSession))
+                        .andReturn().getResponse().getContentAsString(),
+                "$.reviewVersion");
+        mvc.perform(post("/api/doctors/{id}/verification/review", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reviewVersion\":\"" + subVer + "\"}")
+                        .session(adminSession).with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
+
+        String underReviewVer = JsonPath.read(
+                mvc.perform(get("/api/doctors/{id}/verification", doctorId).session(adminSession))
+                        .andReturn().getResponse().getContentAsString(),
+                "$.reviewVersion");
+
+        // Admin rejects the underlying DoctorApplication via legacy endpoint
+        mvc.perform(patch("/api/doctor-applications/{appId}/reject", applicationId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"Invalid medical credentials\"}")
+                        .session(adminSession).with(csrf().asHeader()))
+                .andExpect(status().isOk());
+
+        // Subsequent verification approval must fail closed (409 or 403; never approve or re-promote)
+        mvc.perform(post("/api/doctors/{id}/verification/approve", doctorId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reviewVersion\":\"" + underReviewVer + "\"}")
+                        .session(adminSession).with(csrf().asHeader()))
+                .andExpect(status().isConflict());
+
+        assertThat(applications.findById(applicationId).orElseThrow().getStatus())
+                .isEqualTo(ApplicationStatus.REJECTED);
+        assertThat(doctors.findById(doctorId).orElseThrow().getVerificationStatus())
+                .isEqualTo(VerificationStatus.REJECTED);
     }
 
     private User createUser(String email, Role role) {

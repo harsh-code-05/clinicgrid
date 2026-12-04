@@ -641,8 +641,8 @@ export default function AdminVerificationPanel() {
                 </div>
               )}
 
-              {decisionError && (
-                <div className="dashboard-alert alert-error" role="alert">
+              {decisionError && detailStatus !== 'UNDER_REVIEW' && (
+                <div className="dashboard-alert alert-error" role="alert" data-testid="admin-decision-error">
                   <div>{decisionError}</div>
                 </div>
               )}
@@ -849,6 +849,12 @@ export default function AdminVerificationPanel() {
                           disabled={Boolean(decisionBusy)}
                         />
                       </div>
+
+                      {decisionError && (
+                        <div className="dashboard-alert alert-error" role="alert" data-testid="admin-decision-error">
+                          <div>{decisionError}</div>
+                        </div>
+                      )}
 
                       <div className="verification-action-bar">
                         <button

@@ -77,6 +77,39 @@ class DoctorManagementAccess {
         return doctorUserId;
     }
 
+    long requireAdminAndDoctorUserId(long doctorId, Authentication authentication) {
+        requireDecisionAdmin(LocalAccount.require(authentication), authentication);
+        return doctors.findUserIdById(doctorId)
+                .orElseThrow(() -> new ResourceNotFoundException("Doctor not found"));
+    }
+
+    void requireLockedApprovalRoles(long doctorUserId, Authentication authentication) {
+        LocalAccount actorAccount = LocalAccount.require(authentication);
+        long firstUserId = Math.min(actorAccount.id(), doctorUserId);
+        long secondUserId = Math.max(actorAccount.id(), doctorUserId);
+
+        // The application and doctor are already locked. Acquire user locks by ID.
+        // Shared row locks block role writes while allowing foreign-key key-share locks.
+        if (users.findByIdForShare(firstUserId).isEmpty()
+                || (firstUserId != secondUserId && users.findByIdForShare(secondUserId).isEmpty())) {
+            throw new ForbiddenException("Administrator and doctor accounts are required for verification approval");
+        }
+
+        // Scalar queries read the live roles even when a User entity is already managed.
+        requireDecisionAdmin(actorAccount, authentication);
+        if (users.findRoleById(doctorUserId).orElse(null) != Role.DOCTOR) {
+            throw new ForbiddenException("Doctor role is required before verification approval");
+        }
+    }
+
+    private void requireDecisionAdmin(LocalAccount actorAccount, Authentication authentication) {
+        BooleanSupplier activeSessionCheck = ActorRoleGuard.resolveRequestSessionGuard(actorAccount, revocationRegistry);
+        ActorRoleGuard.requireActiveSession(activeSessionCheck);
+        if (requireDoctorOrAdminRole(actorAccount.id(), authentication) != Role.ADMIN) {
+            throw new ForbiddenException("This actor cannot make that verification decision");
+        }
+    }
+
     private Access requireManager(Long doctorId, Authentication authentication, boolean lockDoctor) {
         LocalAccount actorAccount = LocalAccount.require(authentication);
         long actorId = actorAccount.id();
