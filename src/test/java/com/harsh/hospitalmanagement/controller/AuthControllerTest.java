@@ -1,13 +1,21 @@
 package com.harsh.hospitalmanagement.controller;
 
 import com.harsh.hospitalmanagement.security.WithMvcSecurity;
+import com.harsh.hospitalmanagement.dto.DoctorRegisterRequest;
+import com.harsh.hospitalmanagement.entity.Doctor;
+import com.harsh.hospitalmanagement.entity.User;
 import com.harsh.hospitalmanagement.enums.AuditEventType;
 import com.harsh.hospitalmanagement.enums.Role;
+import com.harsh.hospitalmanagement.enums.VerificationStatus;
 import com.harsh.hospitalmanagement.security.AuthenticationAudit;
 import com.harsh.hospitalmanagement.security.LocalAccount;
 import com.harsh.hospitalmanagement.service.AuditLogService;
+import com.harsh.hospitalmanagement.service.DoctorService;
 import com.jayway.jsonpath.JsonPath;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
@@ -51,6 +59,60 @@ class AuthControllerTest {
 
     @MockitoBean
     private AuditLogService auditLogService;
+
+    @MockitoBean
+    private DoctorService doctorService;
+
+    @Test
+    void doctorRegistrationPassesPracticeCodesToTheService() throws Exception {
+        User user = new User();
+        user.setEmail("doctor@example.invalid");
+        Doctor doctor = new Doctor();
+        doctor.setId(41L);
+        doctor.setUser(user);
+        doctor.setVerificationStatus(VerificationStatus.UNVERIFIED);
+        when(doctorService.registerDoctor(any(DoctorRegisterRequest.class))).thenReturn(doctor);
+
+        mockMvc.perform(post("/api/auth/register/doctor").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(doctorRegistration("""
+                                "practiceStateCode": 9, "practiceDistrictCode": 157
+                                """)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.role").value("DOCTOR"))
+                .andExpect(jsonPath("$.verificationStatus").value("UNVERIFIED"));
+
+        ArgumentCaptor<DoctorRegisterRequest> request = ArgumentCaptor.forClass(DoctorRegisterRequest.class);
+        verify(doctorService).registerDoctor(request.capture());
+        assertThat(request.getValue().getPracticeStateCode()).isEqualTo(9);
+        assertThat(request.getValue().getPracticeDistrictCode()).isEqualTo(157);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"practiceStateCode", "practiceDistrictCode"})
+    void doctorRegistrationRejectsMissingPracticeFields(String missing) throws Exception {
+        String provided = missing.equals("practiceStateCode") ? "\"practiceDistrictCode\": 157" : "\"practiceStateCode\": 9";
+        mockMvc.perform(post("/api/auth/register/doctor").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content(doctorRegistration(provided)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors." + missing).exists());
+        verifyNoInteractions(doctorService);
+    }
+
+    private String doctorRegistration(String practiceFields) {
+        return """
+                {
+                  "email": "doctor@example.invalid",
+                  "password": "fixture-password",
+                  "firstName": "Priya",
+                  "lastName": "Rao",
+                  "specializationId": 2,
+                  "qualification": "MBBS",
+                  "experience": 5,
+                  %s
+                }
+                """.formatted(practiceFields);
+    }
 
     @Test
     void passwordLoginRotatesSessionAndCsrfThenOnlyProtectedPostCanLogOut() throws Exception {
@@ -189,6 +251,21 @@ class AuthControllerTest {
                 .andExpect(jsonPath("$.headerName").value("X-CSRF-TOKEN"))
                 .andReturn().getResponse().getContentAsString();
         return JsonPath.read(response, "$.token");
+    }
+
+    @Test
+    void csrfIncludesAuthenticatedAccountIdForCrossTabSwitchDetection() throws Exception {
+        var principal = new LocalAccount.PasswordPrincipal(new LocalAccount(77L, "patient77@test.invalid"),
+                "unused", Role.PATIENT);
+        var session = new MockHttpSession();
+        session.setAttribute(CONTEXT_KEY, new SecurityContextImpl(
+                UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.getAuthorities())));
+
+        mockMvc.perform(get("/api/auth/csrf").session(session))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-HMS-Scheduling-Zone", "Asia/Kolkata"))
+                .andExpect(jsonPath("$.accountId").value(77))
+                .andExpect(jsonPath("$.schedulingZoneId").value("Asia/Kolkata"));
     }
 
     private void stubValidCredentials() {

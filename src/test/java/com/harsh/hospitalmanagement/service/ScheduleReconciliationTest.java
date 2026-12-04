@@ -24,6 +24,7 @@ import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.repository.AppointmentRepository;
 import com.harsh.hospitalmanagement.repository.AppointmentSlotRepository;
 import com.harsh.hospitalmanagement.repository.DoctorVerificationDocumentRepository;
+import com.harsh.hospitalmanagement.repository.UserRepository;
 import com.harsh.hospitalmanagement.security.LocalAccount;
 import com.harsh.hospitalmanagement.storage.DocumentKey;
 import com.harsh.hospitalmanagement.storage.DocumentStorage;
@@ -78,7 +79,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class ScheduleReconciliationTest {
 
-    private static final LocalAccount ADMIN = new LocalAccount(0, "admin@test.invalid");
+    private LocalAccount admin;
     private final LocalDate day = LocalDate.now().plusDays(2);
 
     @Autowired
@@ -97,6 +98,21 @@ class ScheduleReconciliationTest {
     private AppointmentRepository appointmentRepository;
     @Autowired
     private DoctorVerificationDocumentRepository documentRepository;
+    @Autowired
+    private UserRepository userRepository;
+
+    @org.junit.jupiter.api.BeforeEach
+    void ensureAdminAccount() {
+        admin = transaction(() -> userRepository.findByEmail("admin@test.invalid")
+                .map(user -> new LocalAccount(user.getId(), user.getEmail()))
+                .orElseGet(() -> {
+                    User u = new User();
+                    u.setEmail("admin@test.invalid");
+                    u.setRole(Role.ADMIN);
+                    entityManager.persist(u);
+                    return account(u);
+                }));
+    }
     @Autowired
     private EntityManager entityManager;
     @Autowired
@@ -155,6 +171,10 @@ class ScheduleReconciliationTest {
     @Test
     void verificationRecordsPrincipalDerivedActorsAndRestrictsDocumentAccess() throws java.io.IOException {
         Doctor doctor = doctor();
+        transaction(() -> {
+            entityManager.find(Doctor.class, doctor.getId()).setVerificationStatus(VerificationStatus.UNVERIFIED);
+            return null;
+        });
         var owner = authentication(doctor.getUser());
         var otherDoctor = authentication(doctor().getUser());
         var admin = authentication(transaction(() -> user(Role.ADMIN)));
@@ -227,7 +247,7 @@ class ScheduleReconciliationTest {
         var proposed = request(doctor, day, "09:00", "10:30");
         proposed.setConsultationMode(mode);
         proposed.setLocationId(mode == ConsultationMode.IN_CLINIC ? clinicId : null);
-        var window = availabilityService.createAvailability(proposed, ADMIN, true);
+        var window = availabilityService.createAvailability(proposed, admin, true);
         var bookedSlot = generate(window).get(1);
         var booking = transaction(() -> {
             AppointmentSlot stored = entityManager.find(AppointmentSlot.class, bookedSlot.getId());
@@ -237,13 +257,13 @@ class ScheduleReconciliationTest {
 
         proposed.setStartTime(LocalTime.of(9, 30));
         proposed.setEndTime(LocalTime.of(10, 0));
-        var updated = availabilityService.updateAvailability(window.getId(), proposed, ADMIN, true);
+        var updated = availabilityService.updateAvailability(window.getId(), proposed, admin, true);
         assertThat(updated.getRevision()).isEqualTo(1);
         assertThat(updated.getConsultationMode()).isEqualTo(mode);
 
         proposed.setConsultationMode(mode == ConsultationMode.IN_CLINIC ? ConsultationMode.VIDEO : ConsultationMode.IN_CLINIC);
         proposed.setLocationId(mode == ConsultationMode.VIDEO ? clinicId : null);
-        assertThatThrownBy(() -> availabilityService.updateAvailability(window.getId(), proposed, ADMIN, true))
+        assertThatThrownBy(() -> availabilityService.updateAvailability(window.getId(), proposed, admin, true))
                 .isInstanceOf(ConflictException.class).hasMessageContaining("original doctor, mode and location");
 
         if (mode == ConsultationMode.IN_CLINIC) {
@@ -251,7 +271,7 @@ class ScheduleReconciliationTest {
                     authentication(doctor.getUser()));
             proposed.setConsultationMode(ConsultationMode.IN_CLINIC);
             proposed.setLocationId(otherClinic.getId());
-            assertThatThrownBy(() -> availabilityService.updateAvailability(window.getId(), proposed, ADMIN, true))
+            assertThatThrownBy(() -> availabilityService.updateAvailability(window.getId(), proposed, admin, true))
                     .isInstanceOf(ConflictException.class).hasMessageContaining("original doctor, mode and location");
         }
 
@@ -290,7 +310,7 @@ class ScheduleReconciliationTest {
         proposed.setConsultationMode(mode);
         proposed.setLocationId(mode == ConsultationMode.IN_CLINIC ? clinicId : null);
 
-        assertThatThrownBy(() -> availabilityService.updateAvailability(window.getId(), proposed, ADMIN, true))
+        assertThatThrownBy(() -> availabilityService.updateAvailability(window.getId(), proposed, admin, true))
                 .isInstanceOf(ConflictException.class).hasMessageContaining("Legacy confirmed appointments must be reconciled");
         assertThat(availabilityService.getAvailabilityById(window.getId()).getRevision()).isZero();
         var stored = appointmentRepository.findById(booking.getId()).orElseThrow();
@@ -311,10 +331,10 @@ class ScheduleReconciliationTest {
         create(target, "09:00", "10:00");
 
         assertThatThrownBy(() -> availabilityService.updateAvailability(window.getId(),
-                request(target, day, "09:00", "10:00"), ADMIN, true))
+                request(target, day, "09:00", "10:00"), admin, true))
                 .isInstanceOf(BadRequestException.class).hasMessageContaining("already has availability");
         var moved = availabilityService.updateAvailability(window.getId(),
-                request(target, day, "10:00", "11:00"), ADMIN, true);
+                request(target, day, "10:00", "11:00"), admin, true);
         assertThat(moved.getDoctor().getId()).isEqualTo(target.getId());
         var stored = appointmentRepository.findById(booking.getId()).orElseThrow();
         assertThat(stored.getDoctor().getId()).isEqualTo(source.getId());
@@ -361,14 +381,14 @@ class ScheduleReconciliationTest {
         var proposed = request(target, targetDate, start, end);
         boolean allowed = edit.equals("shrink");
         if (allowed) {
-            DoctorAvailability updated = availabilityService.updateAvailability(original.getId(), proposed, ADMIN, true);
+            DoctorAvailability updated = availabilityService.updateAvailability(original.getId(), proposed, admin, true);
             assertThat(updated.getRevision()).isEqualTo(1);
             assertThat(slotService.getAvailableSlots(originalDoctor.getId(), day)).isEmpty();
             assertThat(slotService.getAvailableSlots(originalDoctor.getId(), null)).isEmpty();
             assertThatThrownBy(() -> book(patient, originalDoctor, unbooked))
                     .isInstanceOf(BadRequestException.class).hasMessage("Appointment slot is not available");
         } else {
-            assertThatThrownBy(() -> availabilityService.updateAvailability(original.getId(), proposed, ADMIN, true))
+            assertThatThrownBy(() -> availabilityService.updateAvailability(original.getId(), proposed, admin, true))
                     .isInstanceOf(ConflictException.class)
                     .hasMessageContaining(edit.equals("reassign") ? "Cannot reassign" : "must contain");
             var unchanged = availabilityService.getAvailabilityById(original.getId());
@@ -533,12 +553,12 @@ class ScheduleReconciliationTest {
         Long availabilityId = transaction(() ->
                 slotRepository.findById(appointment.getSlot().getId()).orElseThrow().getAvailability().getId());
         var future = request(doctor, day, "11:00", "12:00");
-        assertThatThrownBy(() -> availabilityService.updateAvailability(availabilityId, future, ADMIN, true))
+        assertThatThrownBy(() -> availabilityService.updateAvailability(availabilityId, future, admin, true))
                 .isInstanceOf(ConflictException.class).hasMessageContaining("must contain");
         Appointment completed = appointmentService.completeAppointment(appointment.getId(),
                 account(doctor.getUser()), "ROLE_DOCTOR");
         assertThat(completed.getStatus()).isEqualTo(AppointmentStatus.COMPLETED);
-        availabilityService.updateAvailability(availabilityId, future, ADMIN, true);
+        availabilityService.updateAvailability(availabilityId, future, admin, true);
         assertThat(slotService.getSlotById(completed.getSlot().getId())).satisfies(slot -> {
             assertThat(slot.isRetired()).isTrue();
             assertThat(slot.getDate()).isEqualTo(yesterday);
@@ -695,7 +715,7 @@ class ScheduleReconciliationTest {
 
     private DoctorAvailability edit(DoctorAvailability availability, String start, String end) {
         return availabilityService.updateAvailability(availability.getId(),
-                request(availability.getDoctor(), day, start, end), ADMIN, true);
+                request(availability.getDoctor(), day, start, end), admin, true);
     }
 
     private DoctorAvailabilityRequest request(Doctor doctor, LocalDate date, String start, String end) {
@@ -708,7 +728,7 @@ class ScheduleReconciliationTest {
     }
 
     private List<AppointmentSlot> generate(DoctorAvailability window) {
-        return slotService.generateSlots(window.getId(), ADMIN, true);
+        return slotService.generateSlots(window.getId(), admin, true);
     }
 
     private Appointment book(Patient patient, Doctor doctor, AppointmentSlot slot) {
@@ -758,6 +778,7 @@ class ScheduleReconciliationTest {
             Doctor doctor = new Doctor();
             doctor.setUser(user(Role.DOCTOR));
             doctor.setSpecialization(specialization);
+            doctor.setVerificationStatus(VerificationStatus.VERIFIED);
             entityManager.persist(doctor);
             return doctor;
         });

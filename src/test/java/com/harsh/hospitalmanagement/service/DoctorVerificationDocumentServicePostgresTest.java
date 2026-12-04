@@ -1,5 +1,7 @@
 package com.harsh.hospitalmanagement.service;
 
+import com.harsh.hospitalmanagement.config.safety.PostgresTestTarget;
+import com.harsh.hospitalmanagement.config.safety.RequiresDisposablePostgres;
 import com.harsh.hospitalmanagement.entity.Doctor;
 import com.harsh.hospitalmanagement.entity.DoctorVerificationDocument;
 import com.harsh.hospitalmanagement.entity.DoctorVerificationDocumentEvent;
@@ -26,18 +28,12 @@ import com.harsh.hospitalmanagement.security.LocalAccount;
 import com.harsh.hospitalmanagement.storage.DocumentKey;
 import com.harsh.hospitalmanagement.storage.DocumentStorage;
 import com.harsh.hospitalmanagement.storage.MasterKeyProvider;
+import com.harsh.hospitalmanagement.storage.TestDocumentStorage;
 import com.harsh.hospitalmanagement.storage.VerificationImageValidator;
 import com.harsh.hospitalmanagement.storage.VerificationImageValidator.ValidatedImage;
-import com.sun.jna.platform.win32.Advapi32;
-import com.sun.jna.platform.win32.Advapi32Util;
-import com.sun.jna.platform.win32.Kernel32;
-import com.sun.jna.platform.win32.Kernel32Util;
-import com.sun.jna.platform.win32.WinNT;
-import static com.sun.jna.platform.win32.AccCtrl.SE_OBJECT_TYPE.SE_FILE_OBJECT;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
@@ -90,10 +86,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-@EnabledIfEnvironmentVariable(named = "HMS_DOCUMENT_TEST_DATABASE", matches = ".+")
+@RequiresDisposablePostgres
 @DataJpaTest(properties = "spring.sql.init.mode=never", showSql = false)
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
-@Import({DoctorManagementAccess.class, DoctorVerificationDocumentService.class, DoctorVerificationDocumentServicePostgresTest.StorageTestConfig.class})
+@Import({PostgresTestTarget.TestDataSourceConfiguration.class, DoctorManagementAccess.class, DoctorVerificationDocumentService.class, DoctorVerificationDocumentServicePostgresTest.StorageTestConfig.class})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class DoctorVerificationDocumentServicePostgresTest {
@@ -123,9 +119,9 @@ class DoctorVerificationDocumentServicePostgresTest {
         DocumentStorage documentStorage() throws IOException {
             if (testStorageRoot == null) {
                 Path base = Files.createTempDirectory("hms-test-docs-");
-                testStorageRoot = protectedDirectory(base.resolve("documents"));
+                testStorageRoot = TestDocumentStorage.createProtectedDirectory(base.resolve("documents"));
             }
-            return DocumentStorage.createFilesystemStorage(testStorageRoot, testMasterKeyProvider, UUID::randomUUID);
+            return TestDocumentStorage.createFilesystemStorage(testStorageRoot, testMasterKeyProvider, UUID::randomUUID);
         }
     }
 
@@ -135,36 +131,17 @@ class DoctorVerificationDocumentServicePostgresTest {
     private User doctorUser2;
     private User adminUser;
     private User patientUser;
+    private Specialization spec;
     private ValidatedImage pngImage;
     private ValidatedImage jpegImage;
 
     @DynamicPropertySource
     static void configureDisposablePostgres(DynamicPropertyRegistry registry) {
-        String database = System.getenv("HMS_DOCUMENT_TEST_DATABASE");
-        if (database == null || !database.matches("hms_reconcile_validation_[0-9]{8}_[0-9]{6}_[0-9a-f]{8}")) {
-            throw new IllegalArgumentException("A disposable reconciliation database name is required");
-        }
-        if ("hospital_management".equalsIgnoreCase(database)) {
-            throw new IllegalStateException("Refusing to run tests against production hospital_management database");
-        }
-        String password = System.getenv("HMS_DOCUMENT_TEST_PASSWORD");
-        String effectivePassword = (password != null) ? password : "";
-        registry.add("spring.datasource.url", () -> "jdbc:postgresql://localhost:5433/" + database);
-        registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
-        registry.add("spring.datasource.username", () -> "postgres");
-        registry.add("spring.datasource.password", () -> effectivePassword);
-        registry.add("spring.jpa.hibernate.ddl-auto", () -> "validate");
+        PostgresTestTarget.registerProperties(registry);
     }
 
     @BeforeEach
     void setUp() throws IOException {
-        String currentDb = jdbc.queryForObject("SELECT current_database()", String.class);
-        assertThat(currentDb).matches("hms_reconcile_validation_[0-9]{8}_[0-9]{6}_[0-9a-f]{8}");
-        assertThat(currentDb).isNotEqualToIgnoringCase("hospital_management");
-
-        Long oid = jdbc.queryForObject("SELECT oid FROM pg_database WHERE datname = current_database()", Long.class);
-        assertThat(oid).isNotNull().isGreaterThan(0L);
-
         assertThat(AopUtils.isAopProxy(service)).isTrue();
         protectedRoot = StorageTestConfig.testStorageRoot;
 
@@ -180,10 +157,10 @@ class DoctorVerificationDocumentServicePostgresTest {
 
         Specialization spec = new Specialization();
         spec.setName("Doc Svc Spec " + suffix);
-        spec = specializations.save(spec);
+        this.spec = specializations.save(spec);
 
-        doctor1 = createDoctor(doctorUser1, spec, "Alpha");
-        doctor2 = createDoctor(doctorUser2, spec, "Beta");
+        doctor1 = createDoctor(doctorUser1, this.spec, "Alpha");
+        doctor2 = createDoctor(doctorUser2, this.spec, "Beta");
     }
 
     @AfterEach
@@ -199,6 +176,9 @@ class DoctorVerificationDocumentServicePostgresTest {
             jdbc.update("DELETE FROM users WHERE id IN (?, ?, ?, ?)",
                     doctorUser1.getId(), doctorUser2.getId(), adminUser.getId(),
                     patientUser != null ? patientUser.getId() : -1L);
+        }
+        if (spec != null) {
+            jdbc.update("DELETE FROM specializations WHERE id = ?", spec.getId());
         }
     }
 
@@ -282,9 +262,11 @@ class DoctorVerificationDocumentServicePostgresTest {
     }
 
     @Test
-    void test03_multipleHistoricalRetiredVersions() {
+    void test03_multipleHistoricalRetiredVersions() throws Exception {
         var v1 = service.attachDocument(doctor1.getId(), VerificationDocumentKind.ID_PROOF, pngImage, auth(doctorUser1), "c-1");
+        Thread.sleep(25);
         var v2 = service.attachDocument(doctor1.getId(), VerificationDocumentKind.ID_PROOF, jpegImage, auth(doctorUser1), "c-2");
+        Thread.sleep(25);
         var v3 = service.attachDocument(doctor1.getId(), VerificationDocumentKind.ID_PROOF, pngImage, auth(doctorUser1), "c-3");
 
         var history = service.getDocumentHistory(doctor1.getId(), VerificationDocumentKind.ID_PROOF);
@@ -545,7 +527,7 @@ class DoctorVerificationDocumentServicePostgresTest {
 
         byte[] fileBytes = Files.readAllBytes(filePath);
         fileBytes[fileBytes.length - 1] ^= 0xFF; // Corrupt AES-GCM authentication tag
-        Files.write(filePath, fileBytes);
+        TestDocumentStorage.writeProtectedFile(filePath, fileBytes);
 
         // Reading tampered file must fail closed
         assertThatThrownBy(() -> service.readDocument(
@@ -796,7 +778,7 @@ class DoctorVerificationDocumentServicePostgresTest {
                 .satisfies(ex -> assertThat(ex.getMessage()).doesNotContain(doc.getStorageKey()));
 
         // Restore file, corrupt catalog checksum -> DocumentIntegrityException without leaking key/checksum
-        Files.write(filePath, savedEncrypted);
+        TestDocumentStorage.writeProtectedFile(filePath, savedEncrypted);
         String wrongChecksum = "0".repeat(64);
         jdbc.update("UPDATE doctor_verification_documents SET checksum = ? WHERE id = ?", wrongChecksum, doc.getId());
 
@@ -876,32 +858,5 @@ class DoctorVerificationDocumentServicePostgresTest {
             cipher.init(Cipher.UNWRAP_MODE, masterKey);
             return cipher.unwrap(wrappedKey, "AES", Cipher.SECRET_KEY).getEncoded();
         }
-    }
-
-    private static Path protectedDirectory(Path path) throws IOException {
-        Files.createDirectories(path);
-        var token = new WinNT.HANDLEByReference();
-        if (!Advapi32.INSTANCE.OpenProcessToken(Kernel32.INSTANCE.GetCurrentProcess(), WinNT.TOKEN_QUERY, token)) {
-            throw new IOException("Failed to open current process token");
-        }
-        try {
-            var sid = new WinNT.PSID(Advapi32Util.getTokenAccount(token.getValue()).sid);
-            var acl = new WinNT.ACL(1024);
-            if (!Advapi32.INSTANCE.InitializeAcl(acl, 1024, WinNT.ACL_REVISION)) {
-                throw new IOException("Failed to initialize ACL");
-            }
-            if (!Advapi32.INSTANCE.AddAccessAllowedAceEx(acl, WinNT.ACL_REVISION,
-                    WinNT.OBJECT_INHERIT_ACE | WinNT.CONTAINER_INHERIT_ACE, WinNT.FILE_ALL_ACCESS, sid)) {
-                throw new IOException("Failed to add ACE");
-            }
-            if (Advapi32.INSTANCE.SetNamedSecurityInfo(path.toString(), SE_FILE_OBJECT,
-                    WinNT.DACL_SECURITY_INFORMATION | WinNT.PROTECTED_DACL_SECURITY_INFORMATION,
-                    null, null, acl.getPointer(), null) != 0) {
-                throw new IOException("Failed to set security info");
-            }
-        } finally {
-            Kernel32Util.closeHandleRef(token);
-        }
-        return path;
     }
 }

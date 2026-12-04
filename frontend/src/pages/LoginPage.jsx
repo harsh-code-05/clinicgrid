@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
-import api from '../api/axios';
+import api, { resolveOAuthLoginUrl } from '../api/axios';
 import { mutationErrorMessage, requireJsonResponse } from '../api/responseValidation';
 import { useAuth } from '../context/useAuth';
+import { clearOAuthRedirect, getSafePatientRedirect, saveOAuthRedirect } from '../utils/patientRedirect';
 import './LoginPage.css';
 
 /**
@@ -24,70 +25,40 @@ function getDashboardPath(role) {
   }
 }
 
-/**
- * Strictly validates that a redirect target is a safe internal patient route.
- * Rejects protocol-relative URLs, absolute URLs, backslashes, double slashes,
- * and host-confusion prefixes like /patient.evil.com.
- */
-export function isValidPatientRedirect(target) {
-  if (typeof target !== 'string' || !target.trim()) {
-    return false;
-  }
-  const trimmed = target.trim();
 
-  // Reject protocol-relative URLs (e.g. //evil.example)
-  if (trimmed.startsWith('//')) {
-    return false;
-  }
-
-  // Reject backslashes or percent-encoded backslashes (%5c / %5C)
-  if (trimmed.includes('\\') || /%5c/i.test(trimmed)) {
-    return false;
-  }
-
-  // Reject absolute URLs with schemes (http:, https:, javascript:, data:, etc.)
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
-    return false;
-  }
-
-  // Must begin with "/patient"
-  if (!trimmed.startsWith('/patient')) {
-    return false;
-  }
-
-  // Reject double slashes anywhere in the path (e.g. /patient//evil.com)
-  if (trimmed.includes('//')) {
-    return false;
-  }
-
-  // Character immediately following "/patient" must be end-of-string, '?', or '/'
-  // This rejects "/patient.evil.com", "/patients", etc.
-  const charAfter = trimmed.charAt('/patient'.length);
-  if (charAfter !== '' && charAfter !== '?' && charAfter !== '/') {
-    return false;
-  }
-
-  return true;
-}
-
-export function getSafePatientRedirect(redirect) {
-  return isValidPatientRedirect(redirect) ? redirect.trim() : null;
-}
 
 export default function LoginPage() {
-  const { user, loading, sessionExpired, refreshUser } = useAuth();
+  const { user, loading, sessionExpired, refreshUser, clearAuthRedirectSuppression } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [errorMessage, setErrorMessage] = useState(() => {
-    return searchParams.get('error')
-      ? 'Google sign-in could not be completed. If you use a password for this account, sign in with your password.'
+  const registeredParam = searchParams.get('registered');
+  const registeredSuccess =
+    registeredParam === 'patient'
+      ? 'Registration successful! Please sign in with your email and password.'
+      : registeredParam === 'doctor'
+      ? 'Doctor registration submitted successfully! Please sign in to access your dashboard and verification portal.'
       : '';
+  const [errorMessage, setErrorMessage] = useState(() => {
+    if (searchParams.get('error')) {
+      return 'Google sign-in could not be completed. If you use a password for this account, sign in with your password.';
+    }
+    return '';
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Clear saved redirect once navigation commits or on OAuth error, and lift logout suppression once on public /login
+  useEffect(() => {
+    if (searchParams.get('error') || (!loading && user)) {
+      clearOAuthRedirect();
+    }
+    if (!loading && !user && typeof clearAuthRedirectSuppression === 'function') {
+      clearAuthRedirectSuppression();
+    }
+  }, [searchParams, loading, user, clearAuthRedirectSuppression]);
 
   // If already authenticated and done loading, redirect to role dashboard or redirect target
   if (!loading && user) {
@@ -98,6 +69,20 @@ export default function LoginPage() {
     }
     return <Navigate to={getDashboardPath(user.role)} replace />;
   }
+
+  const handleGoogleClick = (e) => {
+    clearOAuthRedirect();
+    const redirect = searchParams.get('redirect');
+    if (redirect) {
+      saveOAuthRedirect(redirect);
+    }
+    if (typeof window !== 'undefined' && window.location?.hostname?.endsWith('.clinicgrid.tech') && window.location.hostname !== 'clinicgrid.tech') {
+      if (e?.preventDefault) e.preventDefault();
+      const safeRedirect = getSafePatientRedirect(redirect);
+      const targetQuery = safeRedirect ? `?redirect=${encodeURIComponent(safeRedirect)}` : '';
+      window.location.href = `https://clinicgrid.tech/login${targetQuery}`;
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -184,7 +169,7 @@ export default function LoginPage() {
     return (
       <div className="login-page">
         <div className="login-card" style={{ textAlign: 'center' }}>
-          <p>Loading...</p>
+          <p>Loading ClinicGrid…</p>
         </div>
       </div>
     );
@@ -195,8 +180,14 @@ export default function LoginPage() {
       <div className="login-card">
         <div className="login-header">
           <h1>Sign In</h1>
-          <p>Access your Hospital Management account</p>
+          <p>Access your ClinicGrid account</p>
         </div>
+
+        {registeredSuccess && (
+          <div className="login-success" role="status">
+            {registeredSuccess}
+          </div>
+        )}
 
         {(errorMessage || sessionExpired) && (
           <div className="login-error" role="alert">
@@ -259,7 +250,11 @@ export default function LoginPage() {
           <span>or</span>
         </div>
 
-        <a href="/oauth2/authorization/google" className="google-login-btn">
+        <a
+          href={resolveOAuthLoginUrl(undefined, getSafePatientRedirect(searchParams.get('redirect')))}
+          className="google-login-btn"
+          onClick={handleGoogleClick}
+        >
           <svg
             className="google-icon"
             viewBox="0 0 24 24"
@@ -285,6 +280,19 @@ export default function LoginPage() {
           </svg>
           <span>Sign in with Google</span>
         </a>
+
+        <div className="login-register-prompt">
+          <p>Don&apos;t have an account?</p>
+          <div className="login-register-actions">
+            <Link to="/register/patient" className="register-btn-link">
+              Register as Patient
+            </Link>
+            <span className="register-sep">•</span>
+            <Link to="/register/doctor" className="register-btn-link">
+              Apply as Doctor
+            </Link>
+          </div>
+        </div>
 
         <div className="login-footer">
           <Link to="/" className="back-home-link">

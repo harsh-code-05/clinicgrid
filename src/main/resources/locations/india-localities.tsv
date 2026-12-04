@@ -1,0 +1,163 @@
+id	name	type	state	parent_city	latitude	longitude
+loc-mumbai-bandra	Bandra	AREA	Maharashtra	Mumbai	19.0596	72.8295
+loc-mumbai-bandra-west	Bandra West	AREA	Maharashtra	Mumbai	19.0544	72.8266
+loc-mumbai-bandra-east	Bandra East	AREA	Maharashtra	Mumbai	19.0620	72.8480
+loc-mumbai-bandra-kurla-complex	Bandra Kurla Complex	AREA	Maharashtra	Mumbai	19.0673	72.8687
+loc-mumbai-andheri	Andheri	AREA	Maharashtra	Mumbai	19.1136	72.8697
+loc-mumbai-andheri-west	Andheri West	AREA	Maharashtra	Mumbai	19.1363	72.8277
+loc-mumbai-andheri-east	Andheri East	AREA	Maharashtra	Mumbai	19.1158	72.8734
+loc-mumbai-juhu	Juhu	AREA	Maharashtra	Mumbai	19.0988	72.8264
+loc-mumbai-colaba	Colaba	AREA	Maharashtra	Mumbai	18.9067	72.8147
+loc-mumbai-dadar	Dadar	AREA	Maharashtra	Mumbai	19.0178	72.8478
+loc-mumbai-borivali	Borivali	AREA	Maharashtra	Mumbai	19.2307	72.8567
+loc-mumbai-powai	Powai	AREA	Maharashtra	Mumbai	19.1176	72.9060
+loc-mumbai-worli	Worli	AREA	Maharashtra	Mumbai	19.0166	72.8173
+loc-mumbai-lower-parel	Lower Parel	AREA	Maharashtra	Mumbai	18.9984	72.8301
+loc-mumbai-kurla	Kurla	AREA	Maharashtra	Mumbai	19.0657	72.8794
+loc-mumbai-ghatkopar	Ghatkopar	AREA	Maharashtra	Mumbai	19.0860	72.9080
+loc-mumbai-chembur	Chembur	AREA	Maharashtra	Mumbai	19.0522	72.8994
+loc-mumbai-malad	Malad	AREA	Maharashtra	Mumbai	19.1874	72.8484
+loc-mumbai-goregaon	Goregaon	AREA	Maharashtra	Mumbai	19.1663	72.8526
+loc-mumbai-kandivali	Kandivali	AREA	Maharashtra	Mumbai	19.2062	72.8532
+loc-mumbai-santacruz	Santacruz	AREA	Maharashtra	Mumbai	19.0805	72.8368
+loc-mumbai-vile-parle	Vile Parle	AREA	Maharashtra	Mumbai	19.0998	72.8438
+loc-mumbai-khar	Khar	AREA	Maharashtra	Mumbai	19.0700	72.8338
+loc-mumbai-byculla	Byculla	AREA	Maharashtra	Mumbai	18.9760	72.8330
+loc-mumbai-parel	Parel	AREA	Maharashtra	Mumbai	18.9934	72.8397
+loc-city-mumbai	Mumbai	CITY	Maharashtra		19.0760	72.8777
+loc-city-pune	Pune	CITY	Maharashtra		18.5204	73.8567
+loc-pune-kothrud	Kothrud	AREA	Maharashtra	Pune	18.5074	73.8077
+loc-pune-baner	Baner	AREA	Maharashtra	Pune	18.5590	73.7868
+loc-pune-wakad	Wakad	AREA	Maharashtra	Pune	18.5987	73.7688
+loc-pune-viman-nagar	Viman Nagar	AREA	Maharashtra	Pune	18.5679	73.9143
+loc-pune-hinjewadi	Hinjewadi	AREA	Maharashtra	Pune	18.5913	73.7389
+loc-pune-hadapsar	Hadapsar	AREA	Maharashtra	Pune	18.5089	73.9260
+loc-pune-koregaon-park	Koregaon Park	AREA	Maharashtra	Pune	18.5362	73.8940
+loc-pune-shivajinagar	Shivajinagar	AREA	Maharashtra	Pune	18.5314	73.8446
+loc-city-nagpur	Nagpur	CITY	Maharashtra		21.1458	79.0882
+loc-city-thane	Thane	CITY	Maharashtra		19.2183	72.9781
+loc-city-navi-mumbai	Navi Mumbai	CITY	Maharashtra		19.0330	73.0297
+loc-city-nashik	Nashik	CITY	Maharashtra		19.9975	73.7898
+loc-city-aurangabad	Aurangabad	CITY	Maharashtra		19.8762	75.3433
+loc-city-solapur	Solapur	CITY	Maharashtra		17.6599	75.9064
+loc-city-kolhapur	Kolhapur	CITY	Maharashtra		16.7050	74.2433
+loc-city-kalyan	Kalyan	CITY	Maharashtra		19.2403	73.1305
+loc-city-delhi	Delhi	CITY	Delhi		28.6139	77.2090
+loc-city-new-delhi	New Delhi	CITY	Delhi		28.6139	77.2090
+loc-delhi-connaught-place	Connaught Place	AREA	Delhi	Delhi	28.6315	77.2167
+loc-delhi-karol-bagh	Karol Bagh	AREA	Delhi	Delhi	28.6517	77.1906
+loc-delhi-hauz-khas	Hauz Khas	AREA	Delhi	Delhi	28.5494	77.2001
+loc-delhi-saket	Saket	AREA	Delhi	Delhi	28.5245	77.2066
+loc-delhi-dwarka	Dwarka	AREA	Delhi	Delhi	28.5921	77.0460
+loc-delhi-rohini	Rohini	AREA	Delhi	Delhi	28.7495	77.0565
+loc-delhi-chandni-chowk	Chandni Chowk	AREA	Delhi	Delhi	28.6506	77.2303
+loc-delhi-lajpat-nagar	Lajpat Nagar	AREA	Delhi	Delhi	28.5677	77.2433
+loc-delhi-vasant-kunj	Vasant Kunj	AREA	Delhi	Delhi	28.5284	77.1519
+loc-delhi-south-extension	South Extension	AREA	Delhi	Delhi	28.5714	77.2215
+loc-city-noida	Noida	CITY	Uttar Pradesh		28.5355	77.3910
+loc-city-greater-noida	Greater Noida	CITY	Uttar Pradesh		28.4744	77.5040
+loc-city-ghaziabad	Ghaziabad	CITY	Uttar Pradesh		28.6692	77.4538
+loc-city-gurgaon	Gurugram	CITY	Haryana		28.4595	77.0266
+loc-city-faridabad	Faridabad	CITY	Haryana		28.4089	77.3178
+loc-city-bengaluru	Bengaluru	CITY	Karnataka		12.9716	77.5946
+loc-blr-koramangala	Koramangala	AREA	Karnataka	Bengaluru	12.9352	77.6245
+loc-blr-indiranagar	Indiranagar	AREA	Karnataka	Bengaluru	12.9784	77.6408
+loc-blr-whitefield	Whitefield	AREA	Karnataka	Bengaluru	12.9698	77.7500
+loc-blr-hsr-layout	HSR Layout	AREA	Karnataka	Bengaluru	12.9121	77.6446
+loc-blr-jayanagar	Jayanagar	AREA	Karnataka	Bengaluru	12.9308	77.5838
+loc-blr-jp-nagar	JP Nagar	AREA	Karnataka	Bengaluru	12.9077	77.5855
+loc-blr-electronic-city	Electronic City	AREA	Karnataka	Bengaluru	12.8452	77.6602
+loc-blr-marathahalli	Marathahalli	AREA	Karnataka	Bengaluru	12.9591	77.6974
+loc-blr-malleshwaram	Malleshwaram	AREA	Karnataka	Bengaluru	13.0031	77.5643
+loc-blr-bellandur	Bellandur	AREA	Karnataka	Bengaluru	12.9304	77.6784
+loc-city-mysuru	Mysuru	CITY	Karnataka		12.2958	76.6394
+loc-city-hubballi	Hubballi	CITY	Karnataka		15.3647	75.1240
+loc-city-mangaluru	Mangaluru	CITY	Karnataka		12.9141	74.8560
+loc-city-belagavi	Belagavi	CITY	Karnataka		15.8497	74.4977
+loc-city-hyderabad	Hyderabad	CITY	Telangana		17.3850	78.4867
+loc-hyd-banjara-hills	Banjara Hills	AREA	Telangana	Hyderabad	17.4156	78.4350
+loc-hyd-jubilee-hills	Jubilee Hills	AREA	Telangana	Hyderabad	17.4319	78.4073
+loc-hyd-gachibowli	Gachibowli	AREA	Telangana	Hyderabad	17.4401	78.3489
+loc-hyd-hitec-city	Hitec City	AREA	Telangana	Hyderabad	17.4435	78.3772
+loc-hyd-madhapur	Madhapur	AREA	Telangana	Hyderabad	17.4483	78.3915
+loc-hyd-kukatpally	Kukatpally	AREA	Telangana	Hyderabad	17.4875	78.4067
+loc-hyd-secunderabad	Secunderabad	AREA	Telangana	Hyderabad	17.4399	78.4983
+loc-city-warangal	Warangal	CITY	Telangana		17.9689	79.5941
+loc-city-chennai	Chennai	CITY	Tamil Nadu		13.0827	80.2707
+loc-chn-t-nagar	T. Nagar	AREA	Tamil Nadu	Chennai	13.0418	80.2341
+loc-chn-adyar	Adyar	AREA	Tamil Nadu	Chennai	13.0012	80.2565
+loc-chn-anna-nagar	Anna Nagar	AREA	Tamil Nadu	Chennai	13.0850	80.2101
+loc-chn-mylapore	Mylapore	AREA	Tamil Nadu	Chennai	13.0368	80.2676
+loc-chn-velachery	Velachery	AREA	Tamil Nadu	Chennai	12.9815	80.2180
+loc-city-coimbatore	Coimbatore	CITY	Tamil Nadu		11.0168	76.9558
+loc-city-madurai	Madurai	CITY	Tamil Nadu		9.9252	78.1198
+loc-city-tiruchirappalli	Tiruchirappalli	CITY	Tamil Nadu		10.7905	78.7047
+loc-city-salem	Salem	CITY	Tamil Nadu		11.6643	78.1460
+loc-city-kolkata	Kolkata	CITY	West Bengal		22.5726	88.3639
+loc-kol-salt-lake	Salt Lake	AREA	West Bengal	Kolkata	22.5868	88.4178
+loc-kol-park-street	Park Street	AREA	West Bengal	Kolkata	22.5510	88.3533
+loc-kol-new-town	New Town	AREA	West Bengal	Kolkata	22.5958	88.4795
+loc-kol-ballygunge	Ballygunge	AREA	West Bengal	Kolkata	22.5280	88.3650
+loc-city-howrah	Howrah	CITY	West Bengal		22.5958	88.2636
+loc-city-siliguri	Siliguri	CITY	West Bengal		26.7271	88.3953
+loc-city-durgapur	Durgapur	CITY	West Bengal		23.5204	87.3119
+loc-city-asansol	Asansol	CITY	West Bengal		23.6739	86.9524
+loc-city-ahmedabad	Ahmedabad	CITY	Gujarat		23.0225	72.5714
+loc-city-surat	Surat	CITY	Gujarat		21.1702	72.8311
+loc-city-vadodara	Vadodara	CITY	Gujarat		22.3072	73.1812
+loc-city-rajkot	Rajkot	CITY	Gujarat		22.3039	70.8022
+loc-city-bhavnagar	Bhavnagar	CITY	Gujarat		21.7645	72.1519
+loc-city-jamnagar	Jamnagar	CITY	Gujarat		22.4707	70.0577
+loc-city-gandhinagar	Gandhinagar	CITY	Gujarat		23.2156	72.6369
+loc-city-jaipur	Jaipur	CITY	Rajasthan		26.9124	75.7873
+loc-city-jodhpur	Jodhpur	CITY	Rajasthan		26.2389	73.0243
+loc-city-kota	Kota	CITY	Rajasthan		25.2138	75.8648
+loc-city-bikaner	Bikaner	CITY	Rajasthan		28.0229	73.3119
+loc-city-udaipur	Udaipur	CITY	Rajasthan		24.5854	73.7125
+loc-city-ajmer	Ajmer	CITY	Rajasthan		26.4499	74.6399
+loc-city-lucknow	Lucknow	CITY	Uttar Pradesh		26.8467	80.9462
+loc-city-kanpur	Kanpur	CITY	Uttar Pradesh		26.4499	80.3319
+loc-city-varanasi	Varanasi	CITY	Uttar Pradesh		25.3176	82.9739
+loc-city-agra	Agra	CITY	Uttar Pradesh		27.1767	78.0081
+loc-city-prayagraj	Prayagraj	CITY	Uttar Pradesh		25.4358	81.8463
+loc-city-meerut	Meerut	CITY	Uttar Pradesh		28.9845	77.7064
+loc-city-bareilly	Bareilly	CITY	Uttar Pradesh		28.3670	79.4304
+loc-city-aligarh	Aligarh	CITY	Uttar Pradesh		27.8974	78.0880
+loc-city-moradabad	Moradabad	CITY	Uttar Pradesh		28.8386	78.7733
+loc-city-gorakhpur	Gorakhpur	CITY	Uttar Pradesh		26.7606	83.3732
+loc-city-bhopal	Bhopal	CITY	Madhya Pradesh		23.2599	77.4126
+loc-city-indore	Indore	CITY	Madhya Pradesh		22.7196	75.8577
+loc-city-jabalpur	Jabalpur	CITY	Madhya Pradesh		23.1815	79.9864
+loc-city-gwalior	Gwalior	CITY	Madhya Pradesh		26.2183	78.1828
+loc-city-ujjain	Ujjain	CITY	Madhya Pradesh		23.1765	75.7885
+loc-city-patna	Patna	CITY	Bihar		25.5941	85.1376
+loc-city-gaya	Gaya	CITY	Bihar		24.7914	85.0002
+loc-city-bhagalpur	Bhagalpur	CITY	Bihar		25.2425	86.9842
+loc-city-muzaffarpur	Muzaffarpur	CITY	Bihar		26.1209	85.3647
+loc-city-chandigarh	Chandigarh	CITY	Chandigarh		30.7333	76.7794
+loc-city-ludhiana	Ludhiana	CITY	Punjab		30.9010	75.8573
+loc-city-amritsar	Amritsar	CITY	Punjab		31.6340	74.8723
+loc-city-jalandhar	Jalandhar	CITY	Punjab		31.3260	75.5762
+loc-city-thiruvananthapuram	Thiruvananthapuram	CITY	Kerala		8.5241	76.9366
+loc-city-kochi	Kochi	CITY	Kerala		9.9312	76.2673
+loc-city-kozhikode	Kozhikode	CITY	Kerala		11.2588	75.7804
+loc-city-visakhapatnam	Visakhapatnam	CITY	Andhra Pradesh		17.6868	83.2185
+loc-city-vijayawada	Vijayawada	CITY	Andhra Pradesh		16.5062	80.6480
+loc-city-guntur	Guntur	CITY	Andhra Pradesh		16.3067	80.4365
+loc-city-bhubaneswar	Bhubaneswar	CITY	Odisha		20.2961	85.8245
+loc-city-cuttack	Cuttack	CITY	Odisha		20.4625	85.8828
+loc-city-rourkela	Rourkela	CITY	Odisha		22.2604	84.8536
+loc-city-guwahati	Guwahati	CITY	Assam		26.1445	91.7362
+loc-city-shillong	Shillong	CITY	Meghalaya		25.5788	91.8933
+loc-city-agartala	Agartala	CITY	Tripura		23.8315	91.2868
+loc-city-srinagar	Srinagar	CITY	Jammu And Kashmir		34.0837	74.7973
+loc-city-jammu	Jammu	CITY	Jammu And Kashmir		32.7266	74.8570
+loc-city-leh	Leh	CITY	Ladakh		34.1526	77.5771
+loc-city-raipur	Raipur	CITY	Chhattisgarh		21.2514	81.6296
+loc-city-ranchi	Ranchi	CITY	Jharkhand		23.3441	85.3096
+loc-city-jamshedpur	Jamshedpur	CITY	Jharkhand		22.8046	86.2029
+loc-city-dhanbad	Dhanbad	CITY	Jharkhand		23.7957	86.4304
+loc-city-dehradun	Dehradun	CITY	Uttarakhand		30.3165	78.0322
+loc-city-shimla	Shimla	CITY	Himachal Pradesh		31.1048	77.1734
+loc-city-panaji	Panaji	CITY	Goa		15.4909	73.8278
+loc-city-puducherry	Puducherry	CITY	Puducherry		11.9416	79.8083

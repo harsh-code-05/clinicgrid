@@ -3,8 +3,12 @@ package com.harsh.hospitalmanagement.controller;
 import com.harsh.hospitalmanagement.security.LocalAccount;
 import com.harsh.hospitalmanagement.dto.*;
 import com.harsh.hospitalmanagement.entity.DoctorApplication;
+import com.harsh.hospitalmanagement.enums.Role;
+import com.harsh.hospitalmanagement.exception.ForbiddenException;
+import com.harsh.hospitalmanagement.repository.UserRepository;
 import com.harsh.hospitalmanagement.service.DoctorApplicationService;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
@@ -16,9 +20,18 @@ import java.util.List;
 public class DoctorApplicationController {
 
     private final DoctorApplicationService doctorApplicationService;
+    private final UserRepository userRepository;
 
     public DoctorApplicationController(DoctorApplicationService doctorApplicationService) {
+        this(doctorApplicationService, null);
+    }
+
+    @Autowired
+    public DoctorApplicationController(
+            DoctorApplicationService doctorApplicationService,
+            @Autowired(required = false) UserRepository userRepository) {
         this.doctorApplicationService = doctorApplicationService;
+        this.userRepository = userRepository;
     }
 
     /**
@@ -69,7 +82,9 @@ public class DoctorApplicationController {
      * ADMIN only: list all pending doctor applications.
      */
     @GetMapping("/pending")
-    public ResponseEntity<List<DoctorApplicationResponse>> getPendingApplications() {
+    public ResponseEntity<List<DoctorApplicationResponse>> getPendingApplications(
+            Authentication authentication) {
+        requireAdminAccess(authentication);
 
         List<DoctorApplicationResponse> responses =
                 doctorApplicationService.getPendingApplications()
@@ -85,12 +100,29 @@ public class DoctorApplicationController {
      */
     @GetMapping("/{id}")
     public ResponseEntity<DoctorApplicationResponse> getApplicationById(
-            @PathVariable Long id) {
+            @PathVariable Long id,
+            Authentication authentication) {
+        requireAdminAccess(authentication);
 
         DoctorApplication application =
                 doctorApplicationService.getApplicationById(id);
 
         return ResponseEntity.ok(toResponse(application));
+    }
+
+    private void requireAdminAccess(Authentication authentication) {
+        LocalAccount actor = LocalAccount.require(authentication);
+        if (userRepository != null) {
+            if (userRepository.findRoleById(actor.id()).orElse(null) != Role.ADMIN) {
+                throw new ForbiddenException("Only admins can review doctor applications");
+            }
+            return;
+        }
+        boolean hasAdminAuthority = authentication != null && authentication.getAuthorities().stream()
+                .anyMatch(authority -> "ROLE_ADMIN".equals(authority.getAuthority()));
+        if (!hasAdminAuthority) {
+            throw new ForbiddenException("Only admins can review doctor applications");
+        }
     }
 
     /**
@@ -155,6 +187,7 @@ public class DoctorApplicationController {
         response.setLastName(application.getLastName());
         response.setQualification(application.getQualification());
         response.setExperience(application.getExperience());
+        response.setPracticeDistrictCode(application.getPracticeLgdDistrictCode());
         response.setUser(userResponse);
         response.setSpecialization(specializationResponse);
 

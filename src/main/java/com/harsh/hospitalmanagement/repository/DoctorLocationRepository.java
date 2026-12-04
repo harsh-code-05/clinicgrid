@@ -17,6 +17,8 @@ public interface DoctorLocationRepository extends JpaRepository<DoctorLocation, 
 
     List<DoctorLocation> findAllByDoctor_IdAndActiveTrueAndArchivedFalseOrderByIdAsc(Long doctorId);
 
+    List<DoctorLocation> findAllByDoctor_IdAndArchivedFalseOrderByIdAsc(Long doctorId);
+
     @Query("SELECT l FROM DoctorLocation l WHERE l.doctor.id IN :doctorIds AND l.active = true AND l.archived = false ORDER BY l.doctor.id ASC, l.id ASC")
     List<DoctorLocation> findAllActiveByDoctorIds(@Param("doctorIds") Collection<Long> doctorIds);
 }

@@ -11,9 +11,11 @@ import com.harsh.hospitalmanagement.exception.BadRequestException;
 import com.harsh.hospitalmanagement.exception.GlobalExceptionHandler;
 import com.harsh.hospitalmanagement.exception.ResourceNotFoundException;
 import com.harsh.hospitalmanagement.service.DoctorApplicationService;
+import com.harsh.hospitalmanagement.service.LgdDistrictDirectory;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import com.harsh.hospitalmanagement.security.WithLocalUser;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -23,14 +25,17 @@ import java.time.LocalDateTime;
 import java.util.List;
 
 import static com.harsh.hospitalmanagement.security.WithLocalUser.Factory.account;
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@WebMvcTest(controllers = {DoctorApplicationController.class, GlobalExceptionHandler.class})
+@WebMvcTest(controllers = {DoctorApplicationController.class, PracticeDistrictController.class, GlobalExceptionHandler.class})
+@Import(LgdDistrictDirectory.class)
 @WithMvcSecurity
 class DoctorApplicationControllerTest {
 
@@ -39,6 +44,15 @@ class DoctorApplicationControllerTest {
 
     @MockitoBean
     private DoctorApplicationService doctorApplicationService;
+
+    @Test
+    void publicPracticeDirectoryGroupsDistrictsByOfficialStateCode() throws Exception {
+        mockMvc.perform(get("/api/v2/discovery/districts"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(36))
+                .andExpect(jsonPath("$[?(@.code == 9)].districts[*].code", hasItem(157)))
+                .andExpect(jsonPath("$[?(@.code == 27)].districts[*].code", not(hasItem(157))));
+    }
 
     // -----------------------------------------------------------------------
     // Helper: build a minimal DoctorApplication with all non-null fields
@@ -63,6 +77,7 @@ class DoctorApplicationControllerTest {
         app.setLastName("Smith");
         app.setQualification("MBBS");
         app.setExperience(5);
+        app.setPracticeLgdDistrictCode(157);
         app.setStatus(ApplicationStatus.PENDING);
         app.setCreatedAt(LocalDateTime.now());
         return app;
@@ -86,7 +101,9 @@ class DoctorApplicationControllerTest {
                     "lastName": "Smith",
                     "specializationId": 1,
                     "qualification": "MBBS",
-                    "experience": 5
+                    "experience": 5,
+                    "practiceStateCode": 9,
+                    "practiceDistrictCode": 157
                 }
                 """;
 
@@ -95,7 +112,8 @@ class DoctorApplicationControllerTest {
                         .content(json))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("PENDING"))
-                .andExpect(jsonPath("$.firstName").value("Alice"));
+                .andExpect(jsonPath("$.firstName").value("Alice"))
+                .andExpect(jsonPath("$.practiceDistrictCode").value(157));
     }
 
     @Test
@@ -115,6 +133,27 @@ class DoctorApplicationControllerTest {
     }
 
     @Test
+    void registerDoctorRejectsMissingPracticeDistrictBeforeCallingService() throws Exception {
+        mockMvc.perform(post("/api/doctor-applications/register").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                    "email": "registrant@example.invalid",
+                                    "password": "Fixture-Password-123",
+                                    "firstName": "Alice",
+                                    "lastName": "Smith",
+                                    "specializationId": 1,
+                                    "qualification": "MBBS",
+                                    "experience": 5,
+                                    "practiceStateCode": 9
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.practiceDistrictCode").value("Practice district is required"));
+        verifyNoInteractions(doctorApplicationService);
+    }
+
+    @Test
     void registerDoctor_shouldReturn400_whenEmailAlreadyExists() throws Exception {
 
         when(doctorApplicationService.registerDoctor(any(DoctorRegisterRequest.class)))
@@ -128,7 +167,9 @@ class DoctorApplicationControllerTest {
                     "lastName": "Smith",
                     "specializationId": 1,
                     "qualification": "MBBS",
-                    "experience": 5
+                    "experience": 5,
+                    "practiceStateCode": 9,
+                    "practiceDistrictCode": 157
                 }
                 """;
 
@@ -156,7 +197,9 @@ class DoctorApplicationControllerTest {
                     "lastName": "Smith",
                     "specializationId": 1,
                     "qualification": "MBBS",
-                    "experience": 5
+                    "experience": 5,
+                    "practiceStateCode": 9,
+                    "practiceDistrictCode": 157
                 }
                 """;
 
@@ -176,7 +219,9 @@ class DoctorApplicationControllerTest {
                     "lastName": "Smith",
                     "specializationId": 1,
                     "qualification": "MBBS",
-                    "experience": 5
+                    "experience": 5,
+                    "practiceStateCode": 9,
+                    "practiceDistrictCode": 157
                 }
                 """;
 
@@ -377,5 +422,54 @@ class DoctorApplicationControllerTest {
 
         mockMvc.perform(get("/api/doctor-applications/me"))
                 .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    @WithLocalUser(username = "patient@example.com", roles = "PATIENT")
+    void headRequestsFollowAdminAuthorizationRules() throws Exception {
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head("/api/doctor-applications/pending"))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head("/api/doctor-applications/1"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void registerDoctorRejectsFractionalDistrictCodeAndOversizedBcryptPassword() throws Exception {
+        mockMvc.perform(post("/api/doctor-applications/register").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                    "email": "registrant@example.invalid",
+                                    "password": "Fixture-Password-123",
+                                    "firstName": "Alice",
+                                    "lastName": "Smith",
+                                    "specializationId": 1,
+                                    "qualification": "MBBS",
+                                    "experience": 5,
+                                    "practiceStateCode": 9,
+                                    "practiceDistrictCode": 157.5
+                                }
+                                """))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(post("/api/doctor-applications/register").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                    "email": "registrant@example.invalid",
+                                    "password": "%s",
+                                    "firstName": "Alice",
+                                    "lastName": "Smith",
+                                    "specializationId": 1,
+                                    "qualification": "MBBS",
+                                    "experience": 5,
+                                    "practiceStateCode": 9,
+                                    "practiceDistrictCode": 157
+                                }
+                                """.formatted("€".repeat(25))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.password").exists());
+
+        verifyNoInteractions(doctorApplicationService);
     }
 }

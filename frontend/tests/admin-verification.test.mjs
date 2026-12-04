@@ -1482,3 +1482,348 @@ test('FIX 2 test 6: slow async parseApiErrorDetails 409 preview error on Doctor 
   assert.ok(nodes(tree).find((n) => n.type === 'img' && n.props.src === createdUrls[0]));
   unmount();
 });
+
+test('queue filtering supports UNVERIFIED filter and queries /admin/doctor-verifications with status=UNVERIFIED', async () => {
+  const queueCalls = [];
+  const { render, unmount } = await setupAdminPanel({
+    apiHandlers: {
+      get: async (url, config = {}) => {
+        if (url === '/admin/doctor-verifications') {
+          queueCalls.push(JSON.parse(JSON.stringify(config.params)));
+          return {
+            status: 200,
+            headers: JSON_HEADERS,
+            data: {
+              items: [
+                makeQueueItem(854, {
+                  doctorName: 'Dr. Amit Sharma',
+                  specialization: 'Neurology',
+                  qualification: 'MBBS,MD',
+                  experience: 14,
+                  status: 'UNVERIFIED',
+                  documentStatus: 'STORAGE_UNAVAILABLE',
+                  storageAvailable: false,
+                }),
+              ],
+              page: 0,
+              size: 10,
+              totalElements: 1,
+              totalPages: 1,
+              hasNext: false,
+              hasPrevious: false,
+            },
+          };
+        }
+        return { status: 200, headers: JSON_HEADERS, data: [] };
+      },
+    },
+  });
+
+  let tree = await render();
+  const unverifiedBtn = nodes(tree).find((n) => n.type === 'button' && text(n) === 'Unverified');
+  assert.ok(unverifiedBtn, 'Unverified filter pill should be present');
+  unverifiedBtn.props.onClick();
+  tree = await render();
+  assert.deepEqual(queueCalls.at(-1), { page: 0, size: 10, status: 'UNVERIFIED' });
+  assert.match(text(tree), /Dr\. Amit Sharma/);
+  assert.match(text(tree), /Neurology/);
+  unmount();
+});
+
+test('admin panel renders UNVERIFIED doctor with storage unavailable warning and disables approval', async () => {
+  const { render, unmount } = await setupAdminPanel({
+    apiHandlers: {
+      get: async (url) => {
+        if (url === '/admin/doctor-verifications') {
+          return {
+            status: 200,
+            headers: JSON_HEADERS,
+            data: {
+              items: [
+                makeQueueItem(854, {
+                  doctorName: 'Dr. Amit Sharma',
+                  specialization: 'Neurology',
+                  qualification: 'MBBS,MD',
+                  experience: 14,
+                  status: 'UNVERIFIED',
+                  documentStatus: 'STORAGE_UNAVAILABLE',
+                  storageAvailable: false,
+                }),
+              ],
+              page: 0,
+              size: 10,
+              totalElements: 1,
+              totalPages: 1,
+              hasNext: false,
+              hasPrevious: false,
+            },
+          };
+        }
+        if (url === '/doctors/854/verification') {
+          return {
+            status: 200,
+            headers: JSON_HEADERS,
+            data: makeDetails(854, {
+              status: 'UNVERIFIED',
+              doctorName: 'Dr. Amit Sharma',
+              email: 'doctoramit@gmail.com',
+              specialization: 'Neurology',
+              qualification: 'MBBS,MD',
+              experience: 14,
+              documentStatus: 'STORAGE_UNAVAILABLE',
+              storageAvailable: false,
+              reviewVersion: 'rev-854',
+            }),
+          };
+        }
+        if (url === '/doctors/854/verification/documents') {
+          return { status: 200, headers: JSON_HEADERS, data: [] };
+        }
+        return { status: 200, headers: JSON_HEADERS, data: [] };
+      },
+    },
+  });
+
+  let tree = await render();
+  const reviewBtn = nodes(tree).find((n) => n.type === 'button' && text(n).includes('Review Dossier'));
+  assert.ok(reviewBtn, 'Review Dossier button should be present for Doctor 854');
+  await reviewBtn.props.onClick();
+  tree = await render();
+
+  const renderedText = text(tree);
+  assert.match(renderedText, /Dr\. Amit Sharma/);
+  assert.match(renderedText, /doctoramit@gmail\.com/);
+  assert.match(renderedText, /MBBS,MD/);
+  assert.match(renderedText, /Doctor Registration Status: UNVERIFIED/);
+  assert.match(renderedText, /Document storage unavailable — verification pending/);
+
+  // UNVERIFIED doctor cannot be approved directly (decision controls only exist during UNDER_REVIEW)
+  const approveBtn = nodes(tree).find((n) => n.type === 'button' && text(n).includes('Approve Verification'));
+  assert.equal(approveBtn, undefined, 'Approve button must NOT be rendered for UNVERIFIED doctor');
+  unmount();
+});
+
+test('admin panel disables Approve button when doctor is UNDER_REVIEW but storage is unavailable', async () => {
+  const { render, unmount } = await setupAdminPanel({
+    apiHandlers: {
+      get: async (url) => {
+        if (url === '/admin/doctor-verifications') {
+          return {
+            status: 200,
+            headers: JSON_HEADERS,
+            data: {
+              items: [
+                makeQueueItem(901, {
+                  doctorName: 'Dr. Review Doctor',
+                  status: 'UNDER_REVIEW',
+                  documentStatus: 'STORAGE_UNAVAILABLE',
+                  storageAvailable: false,
+                }),
+              ],
+              page: 0,
+              size: 10,
+              totalElements: 1,
+              totalPages: 1,
+              hasNext: false,
+              hasPrevious: false,
+            },
+          };
+        }
+        if (url === '/doctors/901/verification') {
+          return {
+            status: 200,
+            headers: JSON_HEADERS,
+            data: makeDetails(901, {
+              status: 'UNDER_REVIEW',
+              doctorName: 'Dr. Review Doctor',
+              email: 'reviewdoc@hms.test',
+              documentStatus: 'STORAGE_UNAVAILABLE',
+              storageAvailable: false,
+              reviewVersion: 'rev-901',
+            }),
+          };
+        }
+        if (url === '/doctors/901/verification/documents') {
+          return { status: 200, headers: JSON_HEADERS, data: makeDocs(901) };
+        }
+        return { status: 200, headers: JSON_HEADERS, data: [] };
+      },
+    },
+  });
+
+  let tree = await render();
+  const reviewBtn = nodes(tree).find((n) => n.type === 'button' && text(n).includes('Review Dossier'));
+  assert.ok(reviewBtn, 'Review Dossier button should be present');
+  await reviewBtn.props.onClick();
+  tree = await render();
+
+  const renderedText = text(tree);
+  assert.match(renderedText, /Document storage unavailable — verification pending/);
+
+  const approveBtn = nodes(tree).find((n) => n.type === 'button' && text(n).includes('Approve Verification'));
+  assert.ok(approveBtn, 'Approve button should exist for doctor in UNDER_REVIEW');
+  assert.equal(approveBtn.props.disabled, true, 'Approve button must be disabled when storage is unavailable even if documents are present');
+  unmount();
+});
+
+test('AdminVerificationPanel: approve button is enabled when 2 documents are present and storage is available', async () => {
+  const { render, unmount } = await setupAdminPanel({
+    apiHandlers: {
+      get: async (url) => {
+        if (url === '/admin/doctor-verifications') {
+          return {
+            status: 200,
+            headers: JSON_HEADERS,
+            data: {
+              items: [
+                makeQueueItem(902, {
+                  doctorName: 'Dr. Valid Doctor',
+                  status: 'UNDER_REVIEW',
+                  documentStatus: 'SUBMITTED',
+                  storageAvailable: true,
+                }),
+              ],
+              page: 0,
+              size: 10,
+              totalElements: 1,
+              totalPages: 1,
+              hasPrevious: false,
+              hasNext: false,
+            },
+          };
+        }
+        if (url === '/doctors/902/verification') {
+          return {
+            status: 200,
+            headers: JSON_HEADERS,
+            data: makeDetails(902, {
+              status: 'UNDER_REVIEW',
+              doctorName: 'Dr. Valid Doctor',
+              email: 'validdoc@hms.test',
+              documentStatus: 'SUBMITTED',
+              storageAvailable: true,
+              reviewVersion: 'rev-902',
+            }),
+          };
+        }
+        if (url === '/doctors/902/verification/documents') {
+          return { status: 200, headers: JSON_HEADERS, data: makeDocs(902) };
+        }
+        return { status: 200, headers: JSON_HEADERS, data: [] };
+      },
+    },
+  });
+
+  let tree = await render();
+  const reviewBtn = nodes(tree).find((n) => n.type === 'button' && text(n).includes('Review Dossier'));
+  assert.ok(reviewBtn, 'Review Dossier button should be present');
+  await reviewBtn.props.onClick();
+  tree = await render();
+
+  const approveBtn = nodes(tree).find((n) => n.type === 'button' && text(n).includes('Approve Verification'));
+  assert.ok(approveBtn, 'Approve button should exist');
+  assert.equal(approveBtn.props.disabled, false, 'Approve button must be enabled when documents are present and storage is available');
+  unmount();
+});
+
+test('non-stale HTTP 409 from Approve displays backend message beside Review Decision bar and survives dossier refresh', async () => {
+  let approveAttempt = 0;
+  let status = 'UNDER_REVIEW';
+  let refreshCount = 0;
+
+  const { render, unmount, revokedUrls } = await setupAdminPanel({
+    apiHandlers: {
+      get: async (url) => {
+        if (url === '/admin/doctor-verifications') {
+          return {
+            status: 200,
+            headers: JSON_HEADERS,
+            data: {
+              items: [makeQueueItem(903, { status })],
+              page: 0,
+              size: 10,
+              totalElements: 1,
+              totalPages: 1,
+              hasPrevious: false,
+              hasNext: false,
+            },
+          };
+        }
+        if (url === '/doctors/903/verification') {
+          refreshCount += 1;
+          return { status: 200, headers: JSON_HEADERS, data: makeDetails(903, { status, reviewVersion: 'rev-903' }) };
+        }
+        if (url === '/doctors/903/verification/documents') {
+          return { status: 200, headers: JSON_HEADERS, data: makeDocs(903) };
+        }
+        if (url === '/doctors/903/verification/documents/id-proof') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'image/png' },
+            data: new Blob([PNG_BYTES], { type: 'image/png' }),
+          };
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      },
+      post: async (url, body) => {
+        if (url === '/doctors/903/verification/approve') {
+          assert.deepEqual(JSON.parse(JSON.stringify(body)), { reviewVersion: 'rev-903' });
+          approveAttempt += 1;
+          if (approveAttempt === 1) {
+            const err = new Error('Conflict');
+            err.response = {
+              status: 409,
+              data: { status: 409, message: 'Doctor application must be approved before verification approval' },
+            };
+            throw err;
+          }
+          status = 'VERIFIED';
+          return { status: 204, data: null };
+        }
+        throw new Error(`Unexpected POST ${url}`);
+      },
+    },
+  });
+
+  let tree = await render();
+  await nodes(tree).find((n) => n.type === 'button' && text(n).includes('Review Dossier')).props.onClick();
+  tree = await render();
+
+  // Open preview so we also verify 409 revokes preview without hiding the error
+  nodes(tree).find((n) => n.type === 'button' && text(n).includes('Preview ID Proof')).props.onClick();
+  tree = await render();
+
+  await nodes(tree).find((n) => n.type === 'button' && text(n).includes('Approve Verification')).props.onClick();
+  tree = await render();
+
+  assert.equal(revokedUrls.length, 1);
+  assert.ok(refreshCount >= 2, '409 must trigger dossier refresh');
+
+  // Verify the backend 409 message is rendered INSIDE the Review Decision box beside the action bar
+  const reviewDecisionBox = nodes(tree).find(
+    (n) =>
+      n.type === 'div'
+      && String(n.props?.className || '').includes('verification-doc-box')
+      && text(n).includes('Review Decision')
+      && text(n).includes('Approve Verification'),
+  );
+  assert.ok(reviewDecisionBox, 'Review Decision box must remain rendered');
+
+  const errorBanner = nodes(reviewDecisionBox).find(
+    (n) => n.props?.role === 'alert' && n.props?.['data-testid'] === 'admin-decision-error',
+  );
+  assert.ok(errorBanner, 'Decision error alert must render inside the Review Decision card beside the action buttons');
+  assert.match(text(errorBanner), /Doctor application must be approved before verification approval/);
+
+  // Clicking Approve again once backend succeeds refreshes status to VERIFIED and clears the error
+  await nodes(tree).find((n) => n.type === 'button' && text(n).includes('Approve Verification')).props.onClick();
+  tree = await render();
+
+  assert.match(text(tree), /has been marked VERIFIED/);
+  assert.equal(
+    nodes(tree).find((n) => n.props?.['data-testid'] === 'admin-decision-error'),
+    undefined,
+    'Decision error must clear after successful approval',
+  );
+  unmount();
+});

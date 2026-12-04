@@ -1,5 +1,7 @@
-import { Navigate } from 'react-router-dom';
+import { Fragment, useEffect } from 'react';
+import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/useAuth';
+import { clearOAuthRedirect, isValidPatientRedirect } from '../utils/patientRedirect';
 
 /**
  * Normalizes a backend role string by stripping the "ROLE_" prefix
@@ -19,14 +21,27 @@ function normalizeRole(role) {
  *   children     – the protected content to render.
  */
 export default function ProtectedRoute({ allowedRoles, children }) {
-  const { user, loading } = useAuth();
+  const { user, loading, authRedirectSuppressed } = useAuth();
+  const location = useLocation();
+
+  useEffect(() => {
+    if (user) {
+      clearOAuthRedirect();
+    }
+  }, [user]);
 
   if (loading) {
     return <div>Loading…</div>;
   }
 
   if (!user) {
-    return <Navigate to="/login" replace />;
+    if (authRedirectSuppressed) {
+      return <Navigate to="/login" replace />;
+    }
+    const target = (location?.pathname || '') + (location?.search || '');
+    const safeTarget = isValidPatientRedirect(target) ? target : null;
+    const loginUrl = safeTarget ? `/login?redirect=${encodeURIComponent(safeTarget)}` : '/login';
+    return <Navigate to={loginUrl} replace />;
   }
 
   if (allowedRoles && allowedRoles.length > 0) {
@@ -40,5 +55,5 @@ export default function ProtectedRoute({ allowedRoles, children }) {
     }
   }
 
-  return children;
+  return <Fragment key={user.id}>{children}</Fragment>;
 }

@@ -14,13 +14,14 @@ export function formatLocation({ name, state, parentCity }) {
 export function locationDraft(filters) {
   const { city, locationId, locationType, locationName, locationState, locationParentCity } = filters;
   if (locationId && ['CITY', 'AREA', 'DISTRICT'].includes(locationType) && locationName && locationState) {
+    const isLocalDir = locationId.startsWith('loc-');
     const selection = {
       id: locationId,
       type: locationType,
       name: locationName,
       state: locationState,
       parentCity: locationParentCity,
-      source: locationType === 'DISTRICT' ? 'LGD' : 'GOOGLE_PLACES',
+      source: locationType === 'DISTRICT' ? 'LGD' : (isLocalDir ? 'LOCAL_DIRECTORY' : 'GOOGLE_PLACES'),
     };
     return { text: formatLocation(selection), selection };
   }
