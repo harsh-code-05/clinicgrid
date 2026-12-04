@@ -14,6 +14,7 @@ import com.harsh.hospitalmanagement.exception.BadRequestException;
 import com.harsh.hospitalmanagement.exception.ConflictException;
 import com.harsh.hospitalmanagement.exception.DocumentIntegrityException;
 import com.harsh.hospitalmanagement.exception.DocumentStorageUnavailableException;
+import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.repository.AppointmentSlotRepository;
 import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
@@ -116,7 +117,6 @@ class DoctorVerificationServiceTest {
         lenient().when(access.requireManager(DOCTOR_ID, authentication))
                 .thenReturn(new DoctorManagementAccess.Access(doctor, actor));
         lenient().when(access.requireAdminAndDoctorUserId(DOCTOR_ID, authentication)).thenReturn(420L);
-        lenient().when(access.requireLiveDoctorAccountRole(420L)).thenReturn(Role.DOCTOR);
         lenient().when(applications.findIdByUserId(420L)).thenReturn(Optional.empty());
         lenient().when(applications.isNotRejectedApplication(420L)).thenReturn(true);
         lenient().when(applications.isEligibleForDoctorOperations(420L)).thenReturn(true);
@@ -336,7 +336,7 @@ class DoctorVerificationServiceTest {
         order.verify(applications).findIdByUserId(420L);
         order.verify(applications).findByIdForUpdate(77L);
         order.verify(access).requireManager(DOCTOR_ID, authentication);
-        order.verify(access).requireLiveDoctorAccountRole(420L);
+        order.verify(access).requireLockedApprovalRoles(420L, authentication);
         order.verify(applications).save(pendingApp);
     }
 
@@ -366,16 +366,18 @@ class DoctorVerificationServiceTest {
         doctor.getUser().setRole(Role.PATIENT);
         assertThatThrownBy(() -> service.transition(
                 DOCTOR_ID, VerificationStatus.VERIFIED, null, version, authentication))
-                .isInstanceOf(com.harsh.hospitalmanagement.exception.ForbiddenException.class)
+                .isInstanceOf(ForbiddenException.class)
                 .hasMessage("Doctor role is required before verification approval");
         assertThat(pendingApp.getStatus()).isEqualTo(ApplicationStatus.PENDING);
         assertThat(pendingApp.getReviewedAt()).isNull();
 
         doctor.getUser().setRole(Role.DOCTOR);
-        when(access.requireLiveDoctorAccountRole(420L)).thenReturn(Role.PATIENT);
+        doThrow(new ForbiddenException(
+                        "Doctor role is required before verification approval"))
+                .when(access).requireLockedApprovalRoles(420L, authentication);
         assertThatThrownBy(() -> service.transition(
                 DOCTOR_ID, VerificationStatus.VERIFIED, null, version, authentication))
-                .isInstanceOf(com.harsh.hospitalmanagement.exception.ForbiddenException.class)
+                .isInstanceOf(ForbiddenException.class)
                 .hasMessage("Doctor role is required before verification approval");
         assertThat(pendingApp.getStatus()).isEqualTo(ApplicationStatus.PENDING);
 

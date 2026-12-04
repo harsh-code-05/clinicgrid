@@ -66,6 +66,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -504,6 +505,204 @@ class DoctorApplicationSecurityPostgresTest {
             assertThat(persistedApp.getStatus()).isEqualTo(ApplicationStatus.PENDING);
             assertThat(persistedApp.getReviewedAt()).isNull();
             assertThat(persistedApp.getReviewedBy()).isNull();
+            assertThat(historyRepository.findByDoctor_IdOrderByOccurredAtDescIdDesc(fixture.doctorId())).isEmpty();
+            return null;
+        });
+    }
+
+    @Test
+    void administratorRoleRevokedBeforeApprovalLockRejectsDecision() throws Exception {
+        RaceFixture fixture = createVerifiedDocRaceFixture();
+        String version = verificationReviewVersion(fixture);
+        DocumentKey qualification = readCommitted(() -> DocumentKey.parse(
+                entityManager.find(Doctor.class, fixture.doctorId()).getQualificationDocumentPath()));
+        var readingEvidence = new CountDownLatch(1);
+        var continueApproval = new CountDownLatch(1);
+        var approvalPid = new AtomicInteger();
+        when(documentStorage.exists(qualification)).thenAnswer(invocation -> {
+            approvalPid.set(backendPid());
+            readingEvidence.countDown();
+            await(continueApproval);
+            return true;
+        });
+
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var approval = executor.submit(() -> approveVerification(fixture, version));
+            await(readingEvidence);
+            int revocationPid = readCommitted(() -> {
+                revokeRole(fixture.admin().id());
+                return backendPid();
+            });
+            assertThat(revocationPid).isNotEqualTo(approvalPid.get());
+            continueApproval.countDown();
+
+            var failure = assertThrows(ExecutionException.class, () -> approval.get(10, TimeUnit.SECONDS));
+            assertThat(failure.getCause()).isInstanceOf(ForbiddenException.class)
+                    .hasMessage("Doctor or admin access is required");
+            assertVerificationDidNotApprove(fixture);
+        } finally {
+            continueApproval.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void administratorRoleRevocationWaitsForApprovalCommit() throws Exception {
+        RaceFixture fixture = createVerifiedDocRaceFixture();
+        String version = verificationReviewVersion(fixture);
+        var approvalLocked = new CountDownLatch(1);
+        var allowApprovalCommit = new CountDownLatch(1);
+        var revocationStarted = new CountDownLatch(1);
+        var approvalPid = new AtomicInteger();
+        var revocationPid = new AtomicInteger();
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var approval = executor.submit(() -> readCommitted(() -> {
+                VerificationStatus status = approveVerification(fixture, version);
+                approvalPid.set(backendPid());
+                approvalLocked.countDown();
+                await(allowApprovalCommit);
+                return status;
+            }));
+            await(approvalLocked);
+            var revocation = executor.submit(() -> readCommitted(() -> {
+                revocationPid.set(backendPid());
+                revocationStarted.countDown();
+                revokeRole(fixture.admin().id());
+                return null;
+            }));
+            await(revocationStarted);
+            assertThat(revocationPid.get()).isNotEqualTo(approvalPid.get());
+            assertThat(countBlockedSessions(approvalPid.get(), 1)).isGreaterThanOrEqualTo(1);
+            assertThat(jdbc.queryForObject("SELECT role FROM users WHERE id = ?",
+                    String.class, fixture.admin().id())).isEqualTo(Role.ADMIN.name());
+            allowApprovalCommit.countDown();
+
+            assertThat(approval.get(10, TimeUnit.SECONDS)).isEqualTo(VerificationStatus.VERIFIED);
+            revocation.get(10, TimeUnit.SECONDS);
+            readCommitted(() -> {
+                assertThat(entityManager.find(User.class, fixture.admin().id()).getRole()).isEqualTo(Role.PATIENT);
+                assertVerifiedWithSingleDecision(fixture);
+                return null;
+            });
+        } finally {
+            allowApprovalCommit.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void concurrentVerificationApprovalsProduceOneDecision() throws Exception {
+        RaceFixture fixture = createVerifiedDocRaceFixture();
+        String version = verificationReviewVersion(fixture);
+        var firstApproved = new CountDownLatch(1);
+        var allowCommit = new CountDownLatch(1);
+        var firstPid = new AtomicInteger();
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var first = executor.submit(() -> readCommitted(() -> {
+                VerificationStatus status = approveVerification(fixture, version);
+                firstPid.set(backendPid());
+                firstApproved.countDown();
+                await(allowCommit);
+                return status;
+            }));
+            await(firstApproved);
+            var second = executor.submit(() -> approveVerification(fixture, version));
+            assertThat(countBlockedSessions(firstPid.get(), 1)).isGreaterThanOrEqualTo(1);
+            allowCommit.countDown();
+
+            assertThat(first.get(10, TimeUnit.SECONDS)).isEqualTo(VerificationStatus.VERIFIED);
+            var failure = assertThrows(ExecutionException.class, () -> second.get(10, TimeUnit.SECONDS));
+            assertThat(failure.getCause()).isInstanceOf(ConflictException.class)
+                    .hasMessageContaining("Verification state has changed");
+            readCommitted(() -> {
+                assertVerifiedWithSingleDecision(fixture);
+                return null;
+            });
+        } finally {
+            allowCommit.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void concurrentDoctorRoleRevocationPreventsVerificationApproval() throws Exception {
+        RaceFixture fixture = createVerifiedDocRaceFixture();
+        String version = verificationReviewVersion(fixture);
+        var doctorRoleLocked = new CountDownLatch(1);
+        var allowRevocationCommit = new CountDownLatch(1);
+        var revocationPid = new AtomicInteger();
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var revocation = executor.submit(() -> readCommitted(() -> {
+                revokeRole(fixture.doctorUserId());
+                revocationPid.set(backendPid());
+                doctorRoleLocked.countDown();
+                await(allowRevocationCommit);
+                return null;
+            }));
+            await(doctorRoleLocked);
+            var approval = executor.submit(() -> approveVerification(fixture, version));
+            assertThat(countBlockedSessions(revocationPid.get(), 1)).isGreaterThanOrEqualTo(1);
+            allowRevocationCommit.countDown();
+
+            revocation.get(10, TimeUnit.SECONDS);
+            var failure = assertThrows(ExecutionException.class, () -> approval.get(10, TimeUnit.SECONDS));
+            assertThat(failure.getCause()).isInstanceOf(ForbiddenException.class)
+                    .hasMessage("Doctor role is required before verification approval");
+            assertVerificationDidNotApprove(fixture);
+        } finally {
+            allowRevocationCommit.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private int backendPid() {
+        return jdbc.queryForObject("SELECT pg_catalog.pg_backend_pid()", Integer.class);
+    }
+
+    private void revokeRole(long userId) {
+        assertThat(jdbc.update("UPDATE users SET role = ? WHERE id = ?", Role.PATIENT.name(), userId))
+                .isEqualTo(1);
+    }
+
+    private VerificationStatus approveVerification(RaceFixture fixture, String version) {
+        var admin = new LocalAccount.PasswordPrincipal(fixture.admin(), "", Role.ADMIN);
+        Authentication authentication = new UsernamePasswordAuthenticationToken(admin, null, admin.getAuthorities());
+        return verificationService.transition(
+                fixture.doctorId(), VerificationStatus.VERIFIED, null, version, authentication);
+    }
+
+    private String verificationReviewVersion(RaceFixture fixture) {
+        return readCommitted(() -> DoctorVerificationService.computeReviewVersion(
+                entityManager.find(Doctor.class, fixture.doctorId()),
+                historyRepository.findByDoctor_IdOrderByOccurredAtDescIdDesc(fixture.doctorId())));
+    }
+
+    private void assertVerifiedWithSingleDecision(RaceFixture fixture) {
+        assertThat(entityManager.find(Doctor.class, fixture.doctorId()).getVerificationStatus())
+                .isEqualTo(VerificationStatus.VERIFIED);
+        DoctorApplication application = entityManager.find(DoctorApplication.class, fixture.applicationId());
+        assertThat(application.getStatus()).isEqualTo(ApplicationStatus.APPROVED);
+        assertThat(application.getReviewedAt()).isNotNull();
+        assertThat(application.getReviewedBy().getId()).isEqualTo(fixture.admin().id());
+        assertThat(historyRepository.findByDoctor_IdOrderByOccurredAtDescIdDesc(fixture.doctorId())).hasSize(1);
+    }
+
+    private void assertVerificationDidNotApprove(RaceFixture fixture) {
+        readCommitted(() -> {
+            assertThat(entityManager.find(Doctor.class, fixture.doctorId()).getVerificationStatus())
+                    .isEqualTo(VerificationStatus.UNDER_REVIEW);
+            DoctorApplication application = entityManager.find(DoctorApplication.class, fixture.applicationId());
+            assertThat(application.getStatus()).isEqualTo(ApplicationStatus.PENDING);
+            assertThat(application.getReviewedAt()).isNull();
+            assertThat(application.getReviewedBy()).isNull();
             assertThat(historyRepository.findByDoctor_IdOrderByOccurredAtDescIdDesc(fixture.doctorId())).isEmpty();
             return null;
         });

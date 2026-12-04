@@ -330,8 +330,7 @@ public class DoctorVerificationService {
                 throw new ConflictException("Rejected doctor application cannot undergo verification");
             }
             if (next == VerificationStatus.VERIFIED) {
-                if (doctor.getUser().getRole() != Role.DOCTOR
-                        || access.requireLiveDoctorAccountRole(doctorUserId) != Role.DOCTOR) {
+                if (doctor.getUser().getRole() != Role.DOCTOR) {
                     throw new ForbiddenException("Doctor role is required before verification approval");
                 }
                 if (lockedApplication != null) {
@@ -353,13 +352,14 @@ public class DoctorVerificationService {
             verifyEvidenceCatalogAndStorage(doctor);
         }
 
-        if (next == VerificationStatus.VERIFIED
-                && lockedApplication != null
-                && lockedApplication.getStatus() == ApplicationStatus.PENDING) {
-            lockedApplication.setStatus(ApplicationStatus.APPROVED);
-            lockedApplication.setReviewedAt(LocalDateTime.now());
-            lockedApplication.setReviewedBy(manager.actor());
-            applications.save(lockedApplication);
+        if (next == VerificationStatus.VERIFIED) {
+            access.requireLockedApprovalRoles(preLockDoctorUserId, authentication);
+            if (lockedApplication != null && lockedApplication.getStatus() == ApplicationStatus.PENDING) {
+                lockedApplication.setStatus(ApplicationStatus.APPROVED);
+                lockedApplication.setReviewedAt(LocalDateTime.now());
+                lockedApplication.setReviewedBy(manager.actor());
+                applications.save(lockedApplication);
+            }
         }
 
         doctor.setVerificationStatus(next);
