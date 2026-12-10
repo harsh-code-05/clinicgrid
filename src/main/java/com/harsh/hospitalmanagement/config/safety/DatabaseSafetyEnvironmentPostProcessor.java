@@ -27,16 +27,9 @@ public class DatabaseSafetyEnvironmentPostProcessor implements EnvironmentPostPr
 
     @Override
     public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
-        boolean deploymentMode = "deployment".equalsIgnoreCase(environment.getProperty("hms.deployment.mode", "local"))
-                || Boolean.parseBoolean(environment.getProperty("hms.deployment.mode", "false"));
-        boolean attestationRequired = deploymentMode
-                || Boolean.parseBoolean(environment.getProperty("hms.release-attestation.required", "false"));
-        if (attestationRequired && (!environment.acceptsProfiles(org.springframework.core.env.Profiles.of("prod"))
-                || Boolean.parseBoolean(environment.getProperty("spring.main.lazy-initialization", "false")))) {
-            throw new IllegalStateException("Release attestation requires the prod profile and eager bean initialization");
-        }
         log.info("HMS Database Safety Gate: early-stage environment inspection...");
+        StartupSafetyPolicy.validateEnvironment(environment, application);
         DatabaseSafetyValidator.validateEnvironment(environment);
-        log.info("HMS Database Safety Gate: PASSED (URL and schema actions satisfy local development isolation constraints)");
+        log.info("HMS Database Safety Gate: PASSED (URL and schema actions satisfy isolation and startup policy constraints)");
     }
 }

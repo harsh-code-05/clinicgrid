@@ -94,31 +94,17 @@ class BackendEnablersControllerTest {
 
     @Test
     @WithLocalUser(username = "patient@test.com", roles = "PATIENT")
-    void getAllDoctors_shouldReturn200_whenAuthenticated() throws Exception {
-        User u = new User();
-        u.setId(2L);
-        u.setEmail("doc@test.com");
-        u.setRole(Role.DOCTOR);
-
-        Specialization s = new Specialization();
-        s.setId(1L);
-        s.setName("Cardiology");
-
-        Doctor d = new Doctor();
-        d.setId(5L);
-        d.setFirstName("John");
-        d.setLastName("Doe");
-        d.setQualification("MD");
-        d.setExperience(10);
-        d.setUser(u);
-        d.setSpecialization(s);
-
-        when(doctorService.getAllDoctors()).thenReturn(List.of(d));
+    void getAllDoctors_shouldReturnPublicDirectoryFields_whenAuthenticated() throws Exception {
+        when(doctorService.getDirectoryDoctors(0)).thenReturn(List.of(
+                new DoctorDirectoryResponse(5L, "John", "Doe", "MD", 10, 1L, "Cardiology")));
 
         mockMvc.perform(get("/api/doctors"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].id").value(5))
-                .andExpect(jsonPath("$[0].firstName").value("John"));
+                .andExpect(jsonPath("$[0].firstName").value("John"))
+                .andExpect(jsonPath("$[0].specialization.name").value("Cardiology"))
+                .andExpect(jsonPath("$[0].user").doesNotExist())
+                .andExpect(jsonPath("$[0].verificationStatus").doesNotExist());
     }
 
     @Test

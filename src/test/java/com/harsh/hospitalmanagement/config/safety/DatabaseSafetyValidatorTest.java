@@ -587,4 +587,25 @@ class DatabaseSafetyValidatorTest {
                     .doesNotThrowAnyException();
         }
     }
+
+    @Test
+    @DisplayName("resolveKeyRingEnvironment honors scoped test env overrides and ignores config-file sources")
+    void resolveKeyRingEnvironmentIsolatesTestEnvAndMergesSpringSources() {
+        var env = new org.springframework.mock.env.MockEnvironment()
+                .withProperty("HMS_DOCUMENT_MASTER_KEY_V2", "spring-v2")
+                .withProperty("UNRELATED_KEY", "ignored");
+        env.getPropertySources().addLast(new org.springframework.core.env.MapPropertySource(
+                "Config resource 'class path resource [application.properties]' via location 'optional:classpath:/'",
+                Map.of("HMS_DOCUMENT_MASTER_KEY_V1", "config-shadow", "HMS_DOCUMENT_MASTER_KEY_V3", "config-injected")));
+        DatabaseSafetyValidator.runWithEnvironmentForTest(
+                Map.of("HMS_DOCUMENT_MASTER_KEY_V1", "scoped-v1", "OTHER", "ignored"),
+                () -> {
+                    Map<String, String> keys = DatabaseSafetyValidator.resolveKeyRingEnvironment(
+                            env, "HMS_DOCUMENT_MASTER_KEY_V", "HMS_DOCUMENT_MASTER_KEY");
+                    assertThat(keys)
+                            .containsEntry("HMS_DOCUMENT_MASTER_KEY_V1", "scoped-v1")
+                            .containsEntry("HMS_DOCUMENT_MASTER_KEY_V2", "spring-v2")
+                            .doesNotContainKeys("HMS_DOCUMENT_MASTER_KEY_V3", "UNRELATED_KEY", "OTHER");
+                });
+    }
 }

@@ -6,9 +6,10 @@ $deployScript = Join-Path $scriptDir "deploy-neon-migrations.ps1"
 function Invoke-DeployScriptCapture {
     param(
         [string[]]$ArgumentList,
-        [hashtable]$EnvVars = @{}
+        [hashtable]$EnvVars = @{},
+        [string]$ScriptPath = $deployScript
     )
-    $allArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $deployScript) + $ArgumentList
+    $allArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $ScriptPath) + $ArgumentList
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "powershell.exe"
     $psi.Arguments = [string]::Join(" ", ($allArgs | ForEach-Object {
@@ -250,7 +251,7 @@ Describe "HMS Neon Deployment Script Preflight Safety Tests" {
             $res.Output | Should Match "Validation passed"
         }
 
-        It "Emits single-migration ledger preflight, 2s lock timeout, DISCO-03 only, and omits bootstrap and grants when -OnlyVersion 10 is applied" {
+        It "Emits single-migration ledger preflight, 2s lock timeout, DISCO-03 only, and omits bootstrap and invokes only read-only privilege checks when -OnlyVersion 10 is applied" {
             $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("hms-neon-onlyver-" + [guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
             try {
@@ -282,7 +283,11 @@ powershell.exe -NoProfile -Command "[IO.File]::WriteAllText($env:HMS_TEST_SQL_OU
                 $sql | Should Not Match "\\echo Applying BASELINE"
                 $sql | Should Not Match "\\echo Applying BILL-01"
                 $sql | Should Not Match "CREATE SCHEMA hms_migration;"
-                $sql | Should Not Match "GRANT USAGE ON SCHEMA public"
+                $sql | Should Not Match "SELECT pg_temp\.hms_runtime_acl(?:_defaults)?\('hms_app_role', true\)"
+                $sql | Should Match "SELECT pg_temp\.hms_runtime_acl\('hms_app_role', false\)"
+                $verify = $sql.IndexOf("SELECT pg_temp.hms_runtime_acl('hms_app_role', false);")
+                $apply = $sql.IndexOf('\echo Applying DISCO-03')
+                $apply | Should BeGreaterThan $verify
             } finally {
                 if (Test-Path -LiteralPath $tempDir) {
                     Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -435,17 +440,16 @@ powershell.exe -NoProfile -Command "$s = [Console]::In.ReadToEnd(); [IO.File]::A
                 }
                 $res.ExitCode | Should Be 0
                 $sql = Get-Content -LiteralPath $stdinCapture -Raw
-                $sql | Should Match "has_schema_privilege\('hms_app_role', 'hms_migration', 'USAGE'\)"
-                $sql | Should Match "pg_has_role\('hms_app_role', r\.oid, 'SET'\)"
-                $sql | Should Match "pg_has_role\('hms_app_role', r\.oid, 'MEMBER'\)"
-                $sql | Should Match "d\.datdba = r\.oid\s+OR has_database_privilege\(r\.oid, current_database\(\), 'CREATE'\)"
-                $sql | Should Match "n\.nspowner = r\.oid\s+OR has_schema_privilege\(r\.oid, n\.nspname, 'CREATE'\)"
+                $sql | Should Match "has_schema_privilege\(runtime_oid, 'hms_migration', 'USAGE'\)"
+                $sql | Should Match "pg_has_role\(runtime_oid, r\.oid, 'SET'\)"
+                $sql | Should Match "pg_has_role\(runtime_oid, r\.oid, 'MEMBER'\)"
+                $sql | Should Match "d\.datdba = r\.oid OR has_database_privilege\(r\.oid, d\.oid, 'CREATE'\)"
+                $sql | Should Match "n\.nspowner = r\.oid OR has_schema_privilege\(r\.oid, n\.oid, 'CREATE'\)"
                 $sql | Should Match "NOT LIKE 'pg!_%' ESCAPE '!'"
-                $sql | Should Match "pg_catalog\.pg_type t[\s\S]*t\.typowner = r\.oid"
-                $sql | Should Match "has_sequence_privilege\('hms_app_role', seq\.fqname, 'USAGE'\)"
-                $sql | Should Match "has_table_privilege\('hms_app_role', 'hms_migration\.migration_ledger', 'SELECT'\)"
-                $sql | Should Match "has_table_privilege\('hms_app_role', 'hms_migration\.migration_ledger', 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'\)"
-                $sql | Should Match "has_column_privilege\(r\.oid, a\.attrelid, a\.attnum, 'UPDATE'\)"
+                $sql | Should Match "pg_proc p WHERE p\.pronamespace = n\.oid AND p\.proowner = r\.oid"
+                $sql | Should Match "pg_type t WHERE t\.typnamespace = n\.oid AND t\.typowner = r\.oid"
+                $sql | Should Match "has_any_column_privilege\(role_oid, metadata_oid, 'INSERT, UPDATE, REFERENCES, SELECT WITH GRANT OPTION'\)"
+                $sql | Should Match "m\.admin_option"
                 $sql | Should Match "FROM hms_migration\.release_target\)\s*<>\s*1"
             } finally {
                 if (Test-Path -LiteralPath $tempDir) {
@@ -478,13 +482,38 @@ powershell.exe -NoProfile -Command "[IO.File]::WriteAllText($env:HMS_TEST_SQL_OU
                 $res.ExitCode | Should Be 0
                 Test-Path -LiteralPath $sqlOut | Should Be $true
                 $sql = Get-Content -LiteralPath $sqlOut -Raw
-                $grantPos = $sql.IndexOf('GRANT USAGE ON SCHEMA public TO "hms_app_role"')
-                $verifyPos = $sql.LastIndexOf('$runtime_role_verify$')
-                $grantPos | Should BeGreaterThan -1
-                $verifyPos | Should BeGreaterThan $grantPos
-                $sql | Should Match "has_database_privilege\(r\.oid, current_database\(\), 'CREATE'\)"
-                $sql | Should Match "has_schema_privilege\(r\.oid, n\.nspname, 'CREATE'\)"
-                $sql | Should Match "has_column_privilege\(r\.oid, a\.attrelid, a\.attnum, 'UPDATE'\)"
+                $sql | Should Not Match '(?im)GRANT[^\r\n]+ON ALL (TABLES|SEQUENCES)'
+                $sql | Should Not Match '(?im)ALTER DEFAULT PRIVILEGES[^\r\n]+GRANT'
+                $sql | Should Match 'ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES'
+                $sql | Should Match 'ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES'
+                $sql | Should Match 'Unexpected default table or sequence privileges'
+                $sql | Should Match "audit_logs', 'SELECT', 'audit'"
+                $sql | Should Match "doctor_verification_document_events', 'SELECT', 'audit'"
+                $sql | Should Match "doctor_verification_documents', 'SELECT, INSERT, UPDATE', 'catalog'"
+                $sql | Should Match 'GRANT INSERT \(%s\) ON TABLE'
+                $sql | Should Match 'REVOKE DELETE, TRUNCATE ON TABLE'
+                $sql | Should Match "relowner = owner_oid"
+                $sql | Should Not Match '(?im)ALTER (TABLE|SEQUENCE|SCHEMA)[^\r\n]+OWNER TO'
+                $sql | Should Match 'REVOKE ALL PRIVILEGES ON SEQUENCE'
+                $sql | Should Match "attidentity <> ''"
+                $sql | Should Match 'has_sequence_privilege\(role_oid, identity_sequence, denied_privileges\)'
+                $sql | Should Match "denied_privileges \|\| ', INSERT, UPDATE, DELETE'"
+                $sql | Should Match 'has_any_column_privilege\(role_oid, relation_oid, denied_columns\)'
+                $defaults = $sql.IndexOf("SELECT pg_temp.hms_runtime_acl_defaults('hms_app_role', true);")
+                $bootstrap = $sql.IndexOf('CREATE SCHEMA hms_migration;')
+                $sql | Should Match 'hms_cleanup_defaults_early'
+                $finalDefaults = $sql.LastIndexOf("SELECT pg_temp.hms_runtime_acl_defaults('hms_app_role', true);")
+                $versionTen = $sql.LastIndexOf("VALUES (10, 'DISCO-03'")
+                $reconcile = $sql.IndexOf("SELECT pg_temp.hms_runtime_acl('hms_app_role', true);")
+                $commit = $sql.IndexOf('COMMIT;', $versionTen)
+                $success = $sql.IndexOf('\echo HMS Neon deployment migration and release verification complete.')
+                $defaults | Should BeGreaterThan -1
+                $bootstrap | Should BeGreaterThan $defaults
+                $finalDefaults | Should BeGreaterThan $bootstrap
+                $versionTen | Should BeGreaterThan $finalDefaults
+                $reconcile | Should BeGreaterThan $versionTen
+                $commit | Should BeGreaterThan $reconcile
+                $success | Should BeGreaterThan $commit
             } finally {
                 if (Test-Path -LiteralPath $tempDir) {
                     Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -492,4 +521,123 @@ powershell.exe -NoProfile -Command "[IO.File]::WriteAllText($env:HMS_TEST_SQL_OU
             }
         }
     }
+    Context "Runtime ACL policy failure handling and exact-byte integrity" {
+        BeforeEach {
+            $aclArgs = @(
+                "-DatabaseName", "hms_prod_neon",
+                "-MigrationUser", "hms_mig_role",
+                "-ApplicationUser", "hms_app_role",
+                "-ExpectedDatabaseOid", "30500",
+                "-ConfirmTarget", "hms_prod_neon:30500",
+                "-DbHost", "ep-example.test.invalid"
+            )
+        }
+
+        It "Reports psql privilege reconciliation failure and does not claim deploy success" {
+            $mock = Join-Path $TestDrive 'acl-denied.cmd'
+            Set-Content -LiteralPath $mock -Encoding Ascii -Value '@echo off
+powershell.exe -NoProfile -Command "$null = [Console]::In.ReadToEnd(); [Console]::Error.WriteLine(''Forbidden effective table privileges'')"
+exit /b 3'
+            $res = Invoke-DeployScriptCapture -ArgumentList ($aclArgs + @('-PsqlPath', $mock)) -EnvVars @{
+                HMS_MIGRATION_PASSWORD = 'synthetic-test-password'
+            }
+            $res.ExitCode | Should Not Be 0
+            $res.Output | Should Match "Forbidden effective table privileges"
+            $res.Output | Should Match "Neon migration stopped with exit code 3"
+            $res.Output | Should Not Match "deployment migration and release verification complete"
+            $res.Output | Should Not Match "synthetic-test-password"
+        }
+
+        It "Rejects reachable cluster-wide data and server capabilities in the runtime preflight" {
+            $policy = Get-Content -LiteralPath (Join-Path $scriptDir 'neon-runtime-privileges.sql') -Raw
+            $policy | Should Match "pg_has_role\(runtime_oid, r\.oid, 'SET'\)"
+            $policy | Should Match "pg_has_role\(runtime_oid, r\.oid, 'USAGE'\)"
+            $policy | Should Match "(?s)r\.oid = ANY \(reachable\).*?r\.rolname IN \([^)]*'pg_read_all_data'[^)]*'pg_write_all_data'[^)]*'pg_read_server_files'[^)]*'pg_write_server_files'[^)]*'pg_execute_server_program'"
+        }
+
+        It "Keeps the ten migration checksums and independently rejects altered operational policy bytes" {
+            $root = Join-Path $TestDrive 'acl-byte-check'
+            $dir = Join-Path $root 'scripts'
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $scriptDir '..\database') -Destination $root -Recurse
+            Copy-Item -LiteralPath $deployScript -Destination $dir
+            $copy = Join-Path $dir 'deploy-neon-migrations.ps1'
+            $policy = Join-Path $dir 'neon-runtime-privileges.sql'
+            Copy-Item -LiteralPath (Join-Path $scriptDir 'neon-runtime-privileges.sql') -Destination $policy
+            Copy-Item -LiteralPath (Join-Path $scriptDir 'neon-identity-write-boundary.sql') -Destination $dir
+            $valid = Invoke-DeployScriptCapture -ScriptPath $copy -ArgumentList (@('-ValidateOnly') + $aclArgs)
+            $valid.ExitCode | Should Be 0
+            $valid.Output | Should Match "verified 10 canonical migrations"
+            [IO.File]::AppendAllText($policy, "-- modified test artifact")
+            $altered = Invoke-DeployScriptCapture -ScriptPath $copy -ArgumentList (@('-ValidateOnly') + $aclArgs)
+            $altered.ExitCode | Should Not Be 0
+            $altered.Output | Should Match "SHA-256 mismatch for scripts/neon-runtime-privileges.sql"
+        }
+    }
+
+    Context "Production identity boundary payload" {
+        It "Replaces the normal runner's broad users rule and checks the boundary before final commit" {
+            $payloadPath = Join-Path $TestDrive 'identity-full.sql'
+            $mock = Join-Path $TestDrive 'identity-full.cmd'
+            Set-Content -LiteralPath $mock -Encoding Ascii -Value '@echo off
+powershell.exe -NoProfile -Command "[IO.File]::WriteAllText($env:HMS_TEST_SQL_OUT, [Console]::In.ReadToEnd())"'
+            $res = Invoke-DeployScriptCapture -ArgumentList @(
+                '-DatabaseName', 'hms_prod_neon', '-MigrationUser', 'hms_mig_role',
+                '-ApplicationUser', 'hms_app_role', '-ExpectedDatabaseOid', '30500',
+                '-ConfirmTarget', 'hms_prod_neon:30500', '-DbHost', 'ep-example.test.invalid',
+                '-PsqlPath', $mock
+            ) -EnvVars @{ HMS_MIGRATION_PASSWORD = 'synthetic-test-password'; HMS_TEST_SQL_OUT = $payloadPath }
+            $res.ExitCode | Should Be 0
+            $sql = Get-Content -LiteralPath $payloadPath -Raw
+            $sql | Should Not Match "'users', 'SELECT, INSERT, UPDATE, DELETE'"
+            $sql | Should Match "REVOKE ALL \(email, google_id, id, password, role\) ON public.users"
+            $sql | Should Match "GRANT SELECT ON public.users"
+            $sql | Should Match "NOT has_schema_privilege\(owner_oid, 'public', 'USAGE'\)"
+            $sql | Should Match "has_schema_privilege\(owner_oid, 'public', 'CREATE'\)"
+            $sql | Should Match "has_column_privilege\(owner_oid, apps_oid, a\.attnum, 'SELECT'\) <> \(a\.attname IN \('id','status','user_id'\)\)"
+            $sql | Should Match "session_user <> 'hms_identity_provisioner'"
+            $sql | Should Match "pg_current_xact_id\(\) AND a.work_pid = pg_backend_pid\(\)"
+            $reconcile = $sql.IndexOf("SELECT pg_temp.hms_identity_acl('hms_app_role', true);")
+            $verify = $sql.LastIndexOf("SELECT pg_temp.hms_identity_acl('hms_app_role', false);")
+            $reconcile | Should BeGreaterThan $sql.LastIndexOf("VALUES (10, 'DISCO-03'")
+            $sql.IndexOf('COMMIT;', $reconcile) | Should BeGreaterThan $reconcile
+            $verify | Should BeGreaterThan $sql.LastIndexOf('BEGIN READ ONLY;')
+        }
+
+        It "Verifies the identity boundary in all OnlyVersion phases without reconciling" {
+            $payloadPath = Join-Path $TestDrive 'identity-only.sql'
+            $mock = Join-Path $TestDrive 'identity-only.cmd'
+            Set-Content -LiteralPath $mock -Encoding Ascii -Value '@echo off
+powershell.exe -NoProfile -Command "[IO.File]::WriteAllText($env:HMS_TEST_SQL_OUT, [Console]::In.ReadToEnd())"'
+            $res = Invoke-DeployScriptCapture -ArgumentList @(
+                '-OnlyVersion', '10', '-DatabaseName', 'hms_prod_neon', '-MigrationUser', 'hms_mig_role',
+                '-ApplicationUser', 'hms_app_role', '-ExpectedDatabaseOid', '30500',
+                '-ConfirmTarget', 'hms_prod_neon:30500', '-DbHost', 'ep-example.test.invalid',
+                '-PsqlPath', $mock
+            ) -EnvVars @{ HMS_MIGRATION_PASSWORD = 'synthetic-test-password'; HMS_TEST_SQL_OUT = $payloadPath }
+            $res.ExitCode | Should Be 0
+            $sql = Get-Content -LiteralPath $payloadPath -Raw
+            ([regex]::Matches($sql, "SELECT pg_temp.hms_identity_acl\('hms_app_role', false\);")).Count | Should Be 3
+            $sql | Should Not Match "SELECT pg_temp.hms_identity_acl\('hms_app_role', true\);"
+            $sql | Should Not Match "'users', 'SELECT, INSERT, UPDATE, DELETE'"
+        }
+
+        It "Stops offline validation when the separately pinned identity policy changes" {
+            $root = Join-Path $TestDrive 'identity-byte-check'
+            $dir = Join-Path $root 'scripts'
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $scriptDir '..\database') -Destination $root -Recurse
+            Copy-Item -LiteralPath $deployScript, (Join-Path $scriptDir 'neon-runtime-privileges.sql'), (Join-Path $scriptDir 'neon-identity-write-boundary.sql') -Destination $dir
+            $policy = Join-Path $dir 'neon-identity-write-boundary.sql'
+            [IO.File]::AppendAllText($policy, '-- changed test bytes')
+            $res = Invoke-DeployScriptCapture -ScriptPath (Join-Path $dir 'deploy-neon-migrations.ps1') -ArgumentList @(
+                '-ValidateOnly', '-DatabaseName', 'hms_prod_neon', '-MigrationUser', 'hms_mig_role',
+                '-ApplicationUser', 'hms_app_role', '-ExpectedDatabaseOid', '30500',
+                '-ConfirmTarget', 'hms_prod_neon:30500', '-DbHost', 'ep-example.test.invalid'
+            )
+            $res.ExitCode | Should Not Be 0
+            $res.Output | Should Match 'SHA-256 mismatch for scripts/neon-identity-write-boundary.sql'
+        }
+    }
+
 }

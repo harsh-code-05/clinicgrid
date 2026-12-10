@@ -54,7 +54,8 @@ public final class HttpS3Client implements S3Client {
 
     public HttpS3Client(String endpoint, String region, String accessKey, String secretKey) {
         this(endpoint, region, accessKey, secretKey,
-                HttpClient.newBuilder().connectTimeout(DEFAULT_CONNECT_TIMEOUT).build(),
+                HttpClient.newBuilder().connectTimeout(DEFAULT_CONNECT_TIMEOUT)
+                        .followRedirects(HttpClient.Redirect.NEVER).build(),
                 DEFAULT_REQUEST_TIMEOUT);
     }
 

@@ -13,6 +13,7 @@ import com.harsh.hospitalmanagement.service.DoctorLocationService;
 import com.harsh.hospitalmanagement.service.DoctorLocationService.ClinicDetails;
 import com.harsh.hospitalmanagement.service.DoctorLocationService.PartialClinicDetails;
 import jakarta.validation.Valid;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -33,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 
 @RestController
+@ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 @RequestMapping("/api/doctors/{doctorId}")
 public class DoctorLocationController {
 

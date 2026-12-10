@@ -22,6 +22,8 @@ class DoctorManagementAccess {
     private final DoctorRepository doctors;
     private final UserRepository users;
     private final HttpSessionRevocationRegistry revocationRegistry;
+    @Autowired(required = false)
+    private DatabaseIdentityWrites identityWrites;
 
     DoctorManagementAccess(DoctorRepository doctors, UserRepository users) {
         this(doctors, users, null);
@@ -90,8 +92,8 @@ class DoctorManagementAccess {
 
         // The application and doctor are already locked. Acquire user locks by ID.
         // Shared row locks block role writes while allowing foreign-key key-share locks.
-        if (users.findByIdForShare(firstUserId).isEmpty()
-                || (firstUserId != secondUserId && users.findByIdForShare(secondUserId).isEmpty())) {
+        if (!lockUserForShare(firstUserId)
+                || (firstUserId != secondUserId && !lockUserForShare(secondUserId))) {
             throw new ForbiddenException("Administrator and doctor accounts are required for verification approval");
         }
 
@@ -100,6 +102,10 @@ class DoctorManagementAccess {
         if (users.findRoleById(doctorUserId).orElse(null) != Role.DOCTOR) {
             throw new ForbiddenException("Doctor role is required before verification approval");
         }
+    }
+
+    private boolean lockUserForShare(long id) {
+        return (identityWrites != null ? identityWrites.lockUser(id, false) : users.findByIdForShare(id)).isPresent();
     }
 
     private void requireDecisionAdmin(LocalAccount actorAccount, Authentication authentication) {

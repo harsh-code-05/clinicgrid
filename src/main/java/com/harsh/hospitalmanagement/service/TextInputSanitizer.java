@@ -5,12 +5,12 @@ import com.harsh.hospitalmanagement.exception.BadRequestException;
 
 import java.nio.charset.StandardCharsets;
 
-final class TextInputSanitizer {
+public final class TextInputSanitizer {
 
     private TextInputSanitizer() {
     }
 
-    static String requireBoundedText(String value, int maxLength, String label) {
+    public static String requireBoundedText(String value, int maxLength, String label) {
         if (value != null && value.indexOf('\0') >= 0) {
             throw new BadRequestException(label + " cannot contain NUL characters");
         }
@@ -47,7 +47,7 @@ final class TextInputSanitizer {
         }
     }
 
-    static void requireValidBcryptPassword(String password) {
+    public static void requireValidBcryptPassword(String password) {
         if (password == null || password.isBlank()) {
             throw new BadRequestException("Password is required");
         }

@@ -1,5 +1,6 @@
 package com.harsh.hospitalmanagement.storage;
 
+import com.harsh.hospitalmanagement.config.safety.DatabaseSafetyValidator;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -11,9 +12,11 @@ import org.springframework.context.annotation.Condition;
 import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.core.type.AnnotatedTypeMetadata;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Map;
@@ -50,9 +53,9 @@ class DocumentStorageConfiguration {
     @Bean
     @Conditional(S3ProviderCondition.class)
     @ConditionalOnMissingBean(MasterKeyProvider.class)
-    EnvMasterKeyProvider envMasterKeyProvider(Settings settings) throws IOException {
+    EnvMasterKeyProvider envMasterKeyProvider(Settings settings, Environment environment) throws IOException {
         validateS3Settings(settings);
-        return createEnvMasterKeyProvider(settings);
+        return createEnvMasterKeyProvider(settings, environment);
     }
 
     private static void validateS3Settings(Settings settings) throws IOException {
@@ -68,6 +71,7 @@ class DocumentStorageConfiguration {
     @Bean
     DocumentStorage documentStorage(
             Settings settings,
+            Environment environment,
             ObjectProvider<MasterKeyProvider> masterKeyProviderProvider,
             ObjectProvider<S3Client> s3ClientProvider
     ) throws IOException {
@@ -83,13 +87,18 @@ class DocumentStorageConfiguration {
 
             MasterKeyProvider masterKeyProvider = masterKeyProviderProvider.getIfAvailable();
             if (masterKeyProvider == null) {
-                masterKeyProvider = createEnvMasterKeyProvider(settings);
+                masterKeyProvider = createEnvMasterKeyProvider(settings, environment);
             }
 
             S3Client s3Client = s3ClientProvider.getIfAvailable();
             if (s3Client == null) {
                 String endpoint = (settings.s3Endpoint() != null && !settings.s3Endpoint().isBlank())
                         ? settings.s3Endpoint() : "https://s3." + settings.s3Region() + ".amazonaws.com";
+                URI uri = URI.create(endpoint.trim());
+                if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null
+                        || uri.getQuery() != null || uri.getFragment() != null) {
+                    throw new IOException("S3 document storage requires an HTTPS endpoint without embedded credentials");
+                }
                 s3Client = new HttpS3Client(endpoint, settings.s3Region(), settings.s3AccessKey(), settings.s3SecretKey());
             }
 
@@ -110,39 +119,25 @@ class DocumentStorageConfiguration {
     }
 
     static EnvMasterKeyProvider createEnvMasterKeyProvider(Settings settings) throws IOException {
-        if (settings.masterKeyVersion() <= 0) {
+        return createEnvMasterKeyProvider(settings, null);
+    }
+
+    static EnvMasterKeyProvider createEnvMasterKeyProvider(Settings settings, Environment environment) throws IOException {
+        Map<String, String> resolvedEnv = DatabaseSafetyValidator.resolveKeyRingEnvironment(
+                environment, EnvMasterKeyProvider.ENV_VAR_PREFIX, "HMS_DOCUMENT_MASTER_KEY");
+        return createEnvMasterKeyProvider(settings.masterKeyVersion(), settings.masterKeySecret(), resolvedEnv);
+    }
+
+    static EnvMasterKeyProvider createEnvMasterKeyProvider(int activeVersion, String v1Fallback,
+                                                          Map<String, String> environment) throws IOException {
+        if (activeVersion <= 0) {
             throw new IOException("Private storage requires a positive master-key version");
         }
-        int activeVersion = settings.masterKeyVersion();
-        Map<Integer, String> keyMap = new java.util.concurrent.ConcurrentHashMap<>();
-
-        for (Map.Entry<String, String> entry : System.getenv().entrySet()) {
-            String envName = entry.getKey();
-            if (envName.startsWith(EnvMasterKeyProvider.ENV_VAR_PREFIX)) {
-                try {
-                    int ver = Integer.parseInt(envName.substring(EnvMasterKeyProvider.ENV_VAR_PREFIX.length()));
-                    if (ver > 0 && entry.getValue() != null && !entry.getValue().isBlank()) {
-                        keyMap.put(ver, entry.getValue().trim());
-                    }
-                } catch (NumberFormatException ignored) {
-                }
-            } else if ("HMS_DOCUMENT_MASTER_KEY".equals(envName)) {
-                if (entry.getValue() != null && !entry.getValue().isBlank()) {
-                    keyMap.putIfAbsent(1, entry.getValue().trim());
-                }
-            }
+        var keys = EnvMasterKeyProvider.configuredKeys(environment, v1Fallback);
+        if (!keys.containsKey(activeVersion)) {
+            throw new IOException("S3 document storage requires HMS_DOCUMENT_MASTER_KEY_V" + activeVersion);
         }
-
-        String secret = settings.masterKeySecret();
-        if (secret != null && !secret.isBlank()) {
-            keyMap.put(activeVersion, secret.trim());
-        }
-
-        if (!keyMap.containsKey(activeVersion)) {
-            throw new IOException("S3 document storage requires master key secret (HMS_DOCUMENT_MASTER_KEY_V"
-                    + activeVersion + " or hms.document-storage.master-key-secret)");
-        }
-        return new EnvMasterKeyProvider(activeVersion, keyMap);
+        return new EnvMasterKeyProvider(activeVersion, keys);
     }
 
     @Bean

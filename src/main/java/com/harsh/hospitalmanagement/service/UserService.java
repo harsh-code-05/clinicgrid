@@ -10,6 +10,8 @@ import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.exception.ResourceNotFoundException;
 import com.harsh.hospitalmanagement.repository.PatientRepository;
 import com.harsh.hospitalmanagement.repository.UserRepository;
+import com.harsh.hospitalmanagement.security.LocalAccount;
+import com.harsh.hospitalmanagement.websocket.HttpSessionRevocationRegistry;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -30,6 +32,10 @@ public class UserService {
     private final PasswordEncoder passwordEncoder;
     @PersistenceContext
     private EntityManager entityManager;
+    @Autowired(required = false)
+    private DatabaseIdentityWrites identityWrites;
+    @Autowired(required = false)
+    private HttpSessionRevocationRegistry sessionRevocationRegistry;
 
     public UserService(
             UserRepository userRepository,
@@ -58,6 +64,7 @@ public class UserService {
                         new ResourceNotFoundException("User not found"));
     }
 
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public User createUser(UserRequest request) {
 
         if (request.getRole() != Role.PATIENT) {
@@ -76,19 +83,27 @@ public class UserService {
         User user = new User();
         user.setEmail(normalizedEmail);
         user.setPassword(passwordEncoder.encode(request.getPassword()));
-        user.setRole(request.getRole());
+        user.setRole(Role.PATIENT);
 
-        return userRepository.save(user);
+        return identityWrites != null ? identityWrites.registerPatient(user) : userRepository.save(user);
     }
 
-    public User createStaffUser(AdminUserRequest request) {
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public User createStaffUser(AdminUserRequest request, LocalAccount actor) {
 
-        if (request.getRole() != Role.DOCTOR &&
-                request.getRole() != Role.ADMIN) {
-
-            throw new BadRequestException(
-                    "Staff role must be DOCTOR or ADMIN");
+        if (request.getRole() != Role.DOCTOR) {
+            throw new BadRequestException("Staff registration requires DOCTOR. Use one-shot provisioning for ADMIN.");
         }
+
+        BooleanSupplier activeSessionGuard = ActorRoleGuard.resolveRequestSessionGuard(actor, sessionRevocationRegistry);
+        ActorRoleGuard.requireActiveSession(activeSessionGuard);
+        Optional<User> administrator = identityWrites != null
+                ? identityWrites.lockUser(actor.id(), false)
+                : userRepository.findByIdForShare(actor.id());
+        if (administrator.map(User::getRole).orElse(null) != Role.ADMIN) {
+            throw new ForbiddenException("Administrator access is required");
+        }
+        ActorRoleGuard.requireActiveSession(activeSessionGuard);
 
         String trimmed = TextInputSanitizer.requireBoundedText(request.getEmail(), 255, "Email");
         TextInputSanitizer.requireValidBcryptPassword(request.getPassword());
@@ -101,9 +116,11 @@ public class UserService {
         User user = new User();
         user.setEmail(normalizedEmail);
         user.setPassword(passwordEncoder.encode(request.getPassword()));
-        user.setRole(request.getRole());
+        user.setRole(Role.DOCTOR);
 
-        return userRepository.save(user);
+        return identityWrites != null
+                ? identityWrites.registerDoctor(user, actor.id(), () -> ActorRoleGuard.requireActiveSession(activeSessionGuard))
+                : userRepository.save(user);
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -144,7 +161,7 @@ public class UserService {
         newUser.setPassword(null);
         newUser.setRole(Role.PATIENT);
         newUser.setGoogleId(cleanGoogleId);
-        User savedUser = userRepository.save(newUser);
+        User savedUser = identityWrites != null ? identityWrites.registerPatient(newUser) : userRepository.save(newUser);
 
         // Safely provision a default Patient profile if patientRepository is available
         if (patientRepository != null && patientRepository.findByUser_Id(savedUser.getId()).isEmpty()) {
@@ -195,6 +212,10 @@ public class UserService {
             throw new BadRequestException("This account is already linked to a different Google account");
         }
 
+        if (identityWrites != null) {
+            return identityWrites.linkGoogle(target, normalizedEmail, cleanGoogleId,
+                    () -> ActorRoleGuard.requireActiveSession(activeSessionGuard));
+        }
         target.setGoogleId(cleanGoogleId);
         return userRepository.save(target);
     }
@@ -216,11 +237,18 @@ public class UserService {
         if (target.getGoogleId() == null || target.getGoogleId().isBlank()) {
             throw new ForbiddenException("Password sign-in cannot be disabled without a linked Google account");
         }
-        target.setPassword(null);
-        userRepository.save(target);
+        if (identityWrites != null) {
+            identityWrites.revokePassword(target, () -> ActorRoleGuard.requireActiveSession(activeSessionGuard));
+        } else {
+            target.setPassword(null);
+            userRepository.save(target);
+        }
     }
 
     private Optional<User> lockAndRefreshUser(Long userId) {
+        if (identityWrites != null) {
+            return identityWrites.lockUser(userId, true);
+        }
         Optional<User> locked = userRepository.findByIdForUpdate(userId);
         if (locked.isPresent() && entityManager != null && entityManager.contains(locked.get())) {
             entityManager.refresh(locked.get());

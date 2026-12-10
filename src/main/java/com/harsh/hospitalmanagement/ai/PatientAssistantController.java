@@ -3,6 +3,7 @@ package com.harsh.hospitalmanagement.ai;
 import com.harsh.hospitalmanagement.security.LocalAccount;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Min;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.http.HttpStatus;
 import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.http.ResponseEntity;
@@ -14,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 
 @RestController
+@ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 @RequestMapping("/api/patient/assistant/sessions")
 public class PatientAssistantController {
     private final PatientAssistantService assistant;

@@ -13,6 +13,7 @@ import com.harsh.hospitalmanagement.entity.Specialization;
 import com.harsh.hospitalmanagement.entity.User;
 import com.harsh.hospitalmanagement.service.DoctorService;
 import jakarta.validation.Valid;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
@@ -20,6 +21,7 @@ import org.springframework.web.bind.annotation.*;
 import java.util.List;
 
 @RestController
+@ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 @RequestMapping("/api/doctors")
 public class DoctorController {
 
@@ -69,21 +71,30 @@ public class DoctorController {
     }
 
     @GetMapping
-    public ResponseEntity<List<DoctorResponse>> getAllDoctors() {
-        List<DoctorResponse> responses = doctorService.getAllDoctors()
-                .stream()
-                .map(this::toResponse)
-                .toList();
-        return ResponseEntity.ok(responses);
+    public ResponseEntity<?> getAllDoctors(@RequestParam(defaultValue = "0") int page,
+                                           Authentication authentication) {
+        if (isAdministrator(authentication)) {
+            List<DoctorResponse> responses = doctorService.getAdminDoctors(LocalAccount.require(authentication))
+                    .stream()
+                    .map(this::toResponse)
+                    .toList();
+            return SensitiveResponseHeaders.apply(ResponseEntity.ok()).body(responses);
+        }
+        return SensitiveResponseHeaders.apply(ResponseEntity.ok()).body(doctorService.getDirectoryDoctors(page));
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<DoctorResponse> getDoctorById(
-            @PathVariable Long id) {
+    public ResponseEntity<?> getDoctorById(@PathVariable Long id, Authentication authentication) {
+        if (isAdministrator(authentication)) {
+            Doctor doctor = doctorService.getAdminDoctor(id, LocalAccount.require(authentication));
+            return SensitiveResponseHeaders.apply(ResponseEntity.ok()).body(toResponse(doctor));
+        }
+        return SensitiveResponseHeaders.apply(ResponseEntity.ok()).body(doctorService.getDirectoryDoctor(id));
+    }
 
-        Doctor doctor = doctorService.getDoctorById(id);
-
-        return ResponseEntity.ok(toResponse(doctor));
+    private static boolean isAdministrator(Authentication authentication) {
+        return authentication != null && authentication.getAuthorities().stream()
+                .anyMatch(authority -> "ROLE_ADMIN".equals(authority.getAuthority()));
     }
 
     private DoctorResponse toResponse(Doctor doctor) {

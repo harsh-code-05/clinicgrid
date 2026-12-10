@@ -5,7 +5,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
@@ -13,6 +13,8 @@ import org.springframework.web.client.RestClientResponseException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.net.URI;
+import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -43,9 +45,11 @@ public class CloudflareAiClient {
         this.inFlightLimiter = new Semaphore(Math.max(1, properties.getMaxConcurrent()));
 
         RestClient.Builder builder = restClientBuilder != null ? restClientBuilder : RestClient.builder();
-        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
-        requestFactory.setConnectTimeout((int) Duration.ofSeconds(5).toMillis());
-        requestFactory.setReadTimeout((int) Duration.ofSeconds(Math.max(5, properties.getTimeoutSeconds())).toMillis());
+        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(5))
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build());
+        requestFactory.setReadTimeout(Duration.ofSeconds(Math.max(5, properties.getTimeoutSeconds())));
 
         this.restClient = builder
                 .requestFactory(requestFactory)
@@ -86,9 +90,7 @@ public class CloudflareAiClient {
                         "Cloudflare Workers AI concurrency limit reached", 429);
             }
 
-            String url = String.format("%s/accounts/%s/ai/v1/chat/completions",
-                    properties.getBaseUrl().replaceAll("/+$", ""),
-                    properties.getAccountId().trim());
+            URI url = chatEndpoint();
 
             log.info("Dispatching Chat Completion to Cloudflare Workers AI model '{}' (account: {})",
                     properties.getModel(), maskAccountId(properties.getAccountId()));
@@ -150,6 +152,16 @@ public class CloudflareAiClient {
                 inFlightLimiter.release();
             }
         }
+    }
+
+    private URI chatEndpoint() {
+        String base = properties.getBaseUrl().replaceAll("/+$", "");
+        String account = properties.getAccountId();
+        if (!"https://api.cloudflare.com/client/v4".equals(base) || !account.matches("[A-Za-z0-9_-]+")) {
+            throw new CloudflareAiException(CloudflareAiException.Reason.CLIENT_ERROR,
+                    "Cloudflare Workers AI requires the official HTTPS endpoint and a valid account identifier", 400);
+        }
+        return URI.create(base + "/accounts/" + account + "/ai/v1/chat/completions");
     }
 
     String parseCompletionContent(String json) {

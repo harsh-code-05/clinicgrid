@@ -28,6 +28,8 @@ public class PatientService {
     private final PatientRepository patientRepository;
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
+    @Autowired(required = false)
+    private DatabaseIdentityWrites identityWrites;
 
     public PatientService(
             PatientRepository patientRepository,
@@ -75,7 +77,7 @@ public class PatientService {
         user.setEmail(normalizedEmail);
         user.setPassword(passwordEncoder.encode(request.getPassword()));
         user.setRole(Role.PATIENT);
-        User savedUser = userRepository.save(user);
+        User savedUser = identityWrites != null ? identityWrites.registerPatient(user) : userRepository.save(user);
 
         Patient patient = new Patient();
         patient.setUser(savedUser);

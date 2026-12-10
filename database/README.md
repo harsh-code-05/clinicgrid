@@ -58,11 +58,35 @@ single `DEPLOYMENT` release target, all ten ordered migration IDs and checksums,
 and the final catalog digest. Missing, partial, or mismatched attestation
 prevents the application from serving HTTP traffic. Attestation runs no migrations.
 
+#### Identity write policy
+
+The deployment runner pins [the identity policy](../scripts/neon-identity-write-boundary.sql)
+independently of the ten schema migrations and the existing runtime ACL policy.
+Normal runs reconcile the identity policy in the final migration transaction.
+`-OnlyVersion 10` requires the reviewed policy to be in place and verifies it
+before the migration, before commit, and during the final read-only pass.
+
+The migration login needs permission to install the identity schema as
+`hms_identity_owner`, a dedicated NOLOGIN role. The runtime login reads
+`public.users` and calls the reviewed identity routines. Provision
+`hms_identity_workflow` and `hms_identity_provisioner` as separate, least-privilege
+logins through the approved DBA process. Use `HMS_IDENTITY_WORKFLOW_PASSWORD` for
+the application workflow connection. Supply `HMS_IDENTITY_PROVISIONER_PASSWORD`
+only to the explicitly enabled non-web ADMIN provisioning task. The separate
+connections use the configured database endpoint with hostname and certificate
+verification in production.
+
+Coordinate the first identity ACL installation with the matching application
+release. Pause identity writes across the cutover because binaries that still
+persist identities directly require the earlier grants. Use a captured ACL
+snapshot and an approved coordinated reversal if the application must be
+rolled back. The historical migrations and identity records stay in place.
+
 #### Coordinated v9 to v10 (`DISCO-03`) cutover and rollback recovery
 
 Both v9 (`nine` ordered ledger entries) and v10 (`ten` ordered ledger entries) binaries enforce an exact ledger/catalog match at `ReleaseAttestationGate` startup:
 
-1. **Before running `-OnlyVersion 10` (`DISCO-03`)**: Take a Neon branch or snapshot backup. Confirm `hms_app_prod` retains runtime `SELECT`/`INSERT`/`UPDATE`/`DELETE` on `public` and `SELECT`/`USAGE`/`TEMP` on `hms_migration`/DB (`deploy-neon-migrations.ps1 -OnlyVersion 10` enforces runtime-role preflight before committing).
+1. **Before running `-OnlyVersion 10` (`DISCO-03`)**: Take a Neon branch or snapshot backup. Confirm the approved runtime and identity privilege policies are already in place. `-OnlyVersion 10` verifies effective access and default privileges without reconciling grants. If privileges have drifted, get separate DBA approval for reconciliation before retrying. Ordinary mode reconciles the named policy and can apply pending migrations, so verify the approved scope before selecting it.
 2. **Zero-downtime cutover**: Keep already-running v9 Render containers alive while `-OnlyVersion 10` commits `practice_lgd_district_code` (nullable, backward-compatible with running v9 SQL). Then trigger the Render v10 deploy; Render routes traffic only after `/api/health` (`ReleaseAttestationGate` + Hibernate `validate`) succeeds. Do **not** restart v9 containers once v10 commits unless rolling back the database first.
 3. **Emergency v10 → v9 database recovery**: If a v10 deploy fails health checks and rollback to the v9 binary is required, **stop all v10 application writers / enter maintenance mode first** so no concurrent v10 transactions can write `practice_lgd_district_code`, then either restore the pre-cutover Neon snapshot or run `database/reconciliation-deployment/recover-disco-03-to-v9.sql` against the reviewed direct Neon endpoint with verified TLS and explicit target variables (`PGSSLMODE=verify-full psql -h <direct-neon-endpoint> -p 5432 -U <migration_user> -d <database_name> -X -w -v ON_ERROR_STOP=1 -v expected_db=<db> -v expected_oid=<oid> -f database/reconciliation-deployment/recover-disco-03-to-v9.sql`, plus `PGSSLROOTCERT=<path-to-ca>` if required by your environment) **before** restarting the v9 binary. The recovery script uses `READ COMMITTED`, acquires the HMS migration advisory lock (`86031920261117001`) plus `ACCESS EXCLUSIVE` locks on `hms_migration.release_target`, `hms_migration.migration_ledger`, and `public.doctor_applications` before validating caller `expected_db`/`expected_oid`, `release_target` (`DEPLOYMENT`), and ledger entries `1..10`, fails closed whenever any populated `practice_lgd_district_code` row exists, drops the DISCO-03 constraint/column, removes ledger version `10`, and verifies `pg_temp.hms_catalog_digest()` equals version `9`'s recorded `catalog_sha256`.
 

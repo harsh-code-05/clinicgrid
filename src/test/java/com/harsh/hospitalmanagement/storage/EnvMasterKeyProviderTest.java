@@ -8,6 +8,8 @@ import java.io.IOException;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Map;
 
@@ -174,5 +176,69 @@ class EnvMasterKeyProviderTest {
         assertThatThrownBy(() -> provider.unwrapDataKey(1, new byte[40]))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("closed");
+    }
+
+    @Test
+    void rejectsNonPositiveActiveAndOperationVersions() throws Exception {
+        String hex = "aa".repeat(32);
+        assertThatThrownBy(() -> new EnvMasterKeyProvider(0, hex))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("positive");
+        assertThatThrownBy(() -> new EnvMasterKeyProvider(-2, Map.of(-2, hex)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("positive");
+        assertThatThrownBy(() -> EnvMasterKeyProvider.fromMap(Map.of("HMS_DOCUMENT_MASTER_KEY_V1", hex), 0))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("positive");
+        assertThatThrownBy(() -> EnvMasterKeyProvider.fromEnvironment(0))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("positive");
+
+        try (var provider = EnvMasterKeyProvider.fromMap(Map.of("HMS_DOCUMENT_MASTER_KEY_V2", hex), 2)) {
+            assertThat(provider.hasKey(0)).isFalse();
+            assertThat(provider.hasKey(-1)).isFalse();
+            assertThatThrownBy(() -> provider.wrapDataKey(0, new byte[32]))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("positive");
+            assertThatThrownBy(() -> provider.unwrapDataKey(-1, new byte[40]))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("positive");
+        }
+    }
+
+    @Test
+    void rejectsNullSecretsAndMalformedAdditionalKeysWithoutFallingBackToUnconfiguredV1() throws Exception {
+        String hexV2 = "bb".repeat(32);
+        assertThatThrownBy(() -> new EnvMasterKeyProvider(1, (String) null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("null or blank");
+
+        Map<Integer, String> withNullVersion = new HashMap<>();
+        withNullVersion.put(1, hexV2);
+        withNullVersion.put(null, hexV2);
+        assertThatThrownBy(() -> new EnvMasterKeyProvider(1, withNullVersion))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("positive");
+
+        assertThatThrownBy(() -> EnvMasterKeyProvider.fromMap(
+                Map.of("HMS_DOCUMENT_MASTER_KEY_V1", "not-valid-hex", "HMS_DOCUMENT_MASTER_KEY_V2", hexV2), 2))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        try (var v2Only = EnvMasterKeyProvider.fromMap(Map.of("HMS_DOCUMENT_MASTER_KEY_V2", hexV2), 2)) {
+            assertThat(v2Only.activeVersion()).isEqualTo(2);
+            assertThat(v2Only.hasKey(1)).isFalse();
+            assertThatThrownBy(() -> v2Only.unwrapDataKey(1, new byte[40]))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("version 1");
+        }
+    }
+
+    @Test
+    void populatedV1DoesNotSatisfyActiveVersionTwoWhenV2Missing() {
+        String hexV1 = "cc".repeat(32);
+        assertThatThrownBy(() -> EnvMasterKeyProvider.fromMap(
+                Map.of("HMS_DOCUMENT_MASTER_KEY_V1", hexV1, "HMS_DOCUMENT_MASTER_KEY", hexV1), 2))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("active version 2");
     }
 }

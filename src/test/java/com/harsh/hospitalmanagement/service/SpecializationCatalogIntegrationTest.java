@@ -12,11 +12,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.MOCK, properties = {
-        "spring.datasource.url=jdbc:h2:mem:spec_catalog_test;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE;MODE=PostgreSQL"
+        "spring.datasource.url=jdbc:h2:mem:spec_catalog_test;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE;MODE=PostgreSQL",
+        "hms.dev.auto-seed-specializations=true",
+        "hms.startup.specializations-check=validate"
 })
 public class SpecializationCatalogIntegrationTest {
 
@@ -27,7 +30,7 @@ public class SpecializationCatalogIntegrationTest {
     private SpecializationService specializationService;
 
     @Autowired
-    private SpecializationInitializer specializationInitializer;
+    private SpecializationCatalogService specializationCatalogService;
 
     private static final List<String> EXPECTED_16_CANONICAL = List.of(
             "Cardiology",
@@ -96,13 +99,16 @@ public class SpecializationCatalogIntegrationTest {
     }
 
     @Test
-    @DisplayName("Idempotency: Re-running SpecializationInitializer does not create duplicate entries")
-    void reRunningInitializerDoesNotDuplicateRecords() {
+    @DisplayName("Idempotency: Re-running SpecializationCatalogService.seedCanonicalSpecialties does not create duplicate entries")
+    void reRunningCatalogSeedingDoesNotDuplicateRecords() {
         int initialCount = specializationService.getAllSpecializations().size();
+        assertThat(SpecializationInitializer.CANONICAL_SPECIALTIES).hasSize(16);
 
-        // Simulate application restart by executing the initializer again
-        specializationInitializer.run();
-        specializationInitializer.run();
+        SpecializationCatalogService.SeedResult first = specializationCatalogService.seedCanonicalSpecialties();
+        SpecializationCatalogService.SeedResult second = specializationCatalogService.seedCanonicalSpecialties();
+
+        assertThat(first).isEqualTo(new SpecializationCatalogService.SeedResult(0, 0, 16));
+        assertThat(second).isEqualTo(new SpecializationCatalogService.SeedResult(0, 0, 16));
 
         int afterCount = specializationService.getAllSpecializations().size();
         assertThat(afterCount).isEqualTo(initialCount);
@@ -113,6 +119,25 @@ public class SpecializationCatalogIntegrationTest {
                     .count();
             assertThat(count).isEqualTo(1L);
         }
+    }
+
+    @Test
+    @DisplayName("Seeding leaves placeholder records unmodified while explicit cleanup removes them")
+    void seedingPreservesPlaceholdersUntilExplicitCleanupRuns() {
+        Specialization placeholder = new Specialization();
+        placeholder.setName("Doc Catalog Spec " + UUID.randomUUID());
+        placeholder.setDescription("Synthetic placeholder");
+        placeholder = specializationRepository.saveAndFlush(placeholder);
+        Long placeholderId = placeholder.getId();
+
+        specializationCatalogService.seedCanonicalSpecialties();
+        assertThat(specializationRepository.findById(placeholderId)).isPresent();
+        assertThat(specializationService.getAllSpecializations())
+                .noneMatch(s -> s.getId().equals(placeholderId));
+
+        int remapped = specializationCatalogService.cleanupLegacyPlaceholders();
+        assertThat(remapped).isEqualTo(1);
+        assertThat(specializationRepository.findById(placeholderId)).isEmpty();
     }
 
     @Test

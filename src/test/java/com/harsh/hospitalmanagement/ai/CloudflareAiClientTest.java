@@ -40,6 +40,18 @@ class CloudflareAiClientTest {
     }
 
     @Test
+    void neverSendsBearerToAnUnapprovedDestination() {
+        for (String base : new String[]{"http://api.cloudflare.com/client/v4",
+                "https://api.cloudflare.com.example.invalid/client/v4", "https://api.cloudflare.com@elsewhere.invalid/client/v4",
+                "https://api.cloudflare.com/client/v4?redirect=elsewhere"}) {
+            properties.setBaseUrl(base);
+            assertThatThrownBy(() -> client.generateChatCompletion("sys", "user"))
+                    .isInstanceOf(CloudflareAiException.class).hasMessageContaining("official HTTPS endpoint");
+        }
+        mockServer.verify();
+    }
+
+    @Test
     void test01_unconfiguredClientThrowsIllegalStateException() {
         CloudflareAiProperties unconfiguredProps = new CloudflareAiProperties();
         CloudflareAiClient unconfiguredClient = new CloudflareAiClient(unconfiguredProps, restClientBuilder.build(), objectMapper);
@@ -167,5 +179,16 @@ class CloudflareAiClientTest {
                 .isEqualTo("******");
         assertThat(CloudflareAiClient.maskAccountId(null))
                 .isEqualTo("<unset>");
+    }
+
+    @Test
+    void rejectsPathTraversalOrInvalidAccountIdBeforeSendingBearer() {
+        for (String badId : new String[]{"../other-account", "acct/sub", "acct?x=1", "acct#frag"}) {
+            properties.setAccountId(badId);
+            assertThatThrownBy(() -> client.generateChatCompletion("sys", "user"))
+                    .isInstanceOf(CloudflareAiException.class)
+                    .hasMessageContaining("official HTTPS endpoint");
+        }
+        mockServer.verify();
     }
 }

@@ -1,2 +1,4 @@
 /mvnw text eol=lf
 *.cmd text eol=crlf
+/scripts/neon-runtime-privileges.sql text eol=lf
+/scripts/neon-identity-write-boundary.sql text eol=lf

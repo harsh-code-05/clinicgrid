@@ -4,12 +4,14 @@ import com.harsh.hospitalmanagement.dto.AuditLogResponse;
 import com.harsh.hospitalmanagement.entity.AuditLog;
 import com.harsh.hospitalmanagement.enums.AuditEventType;
 import com.harsh.hospitalmanagement.service.AuditLogService;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 
 @RestController
+@ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 @RequestMapping("/api/admin/audit-logs")
 public class AuditLogController {
 

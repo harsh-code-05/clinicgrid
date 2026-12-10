@@ -1,5 +1,6 @@
 package com.harsh.hospitalmanagement.service;
 
+import com.harsh.hospitalmanagement.dto.DoctorDirectoryResponse;
 import com.harsh.hospitalmanagement.dto.DoctorManagementProfileResponse;
 import com.harsh.hospitalmanagement.dto.DoctorRegisterRequest;
 import com.harsh.hospitalmanagement.dto.DoctorRequest;
@@ -20,6 +21,8 @@ import com.harsh.hospitalmanagement.repository.DoctorRepository;
 import com.harsh.hospitalmanagement.repository.SpecializationRepository;
 import com.harsh.hospitalmanagement.repository.UserRepository;
 import com.harsh.hospitalmanagement.security.LocalAccount;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -41,6 +44,8 @@ public class DoctorService {
     private final PasswordEncoder passwordEncoder;
     private final DoctorApplicationRepository doctorApplicationRepository;
     private final LgdDistrictDirectory districts;
+    @Autowired(required = false)
+    private DatabaseIdentityWrites identityWrites;
 
     public DoctorService(
             DoctorRepository doctorRepository,
@@ -60,12 +65,30 @@ public class DoctorService {
         this.districts = districts;
     }
 
-    public List<Doctor> getAllDoctors() {
-        return doctorRepository.findAll();
+    @Transactional(readOnly = true)
+    public List<DoctorDirectoryResponse> getDirectoryDoctors(int page) {
+        if (page < 0 || page > 1000) {
+            throw new BadRequestException("Query parameter 'page' must be between 0 and 1000.");
+        }
+        return doctorRepository.findDirectoryDoctors(PageRequest.of(page, DoctorDiscoveryService.MAX_DISCOVERY_RESULTS));
     }
 
-    public Doctor getDoctorById(Long id) {
-        return doctorRepository.findById(id)
+    @Transactional(readOnly = true)
+    public DoctorDirectoryResponse getDirectoryDoctor(Long id) {
+        return doctorRepository.findDirectoryDoctorById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Doctor not found"));
+    }
+
+    @Transactional(readOnly = true)
+    public List<Doctor> getAdminDoctors(LocalAccount actor) {
+        ActorRoleGuard.requireRole(userRepository, actor, Role.ADMIN, "Administrator access is required");
+        return doctorRepository.findAdminDoctors(actor.id());
+    }
+
+    @Transactional(readOnly = true)
+    public Doctor getAdminDoctor(Long id, LocalAccount actor) {
+        ActorRoleGuard.requireRole(userRepository, actor, Role.ADMIN, "Administrator access is required");
+        return doctorRepository.findAdminDoctorById(id, actor.id())
                 .orElseThrow(() -> new ResourceNotFoundException("Doctor not found"));
     }
 
@@ -132,7 +155,10 @@ public class DoctorService {
         user.setEmail(normalizedEmail);
         user.setPassword(passwordEncoder.encode(request.getPassword()));
         user.setRole(Role.DOCTOR);
-        User savedUser = userRepository.save(user);
+        // This public signup creates a new unverified doctor and its pending application together.
+        User savedUser = identityWrites != null
+                ? identityWrites.registerDoctor(user, null, null)
+                : userRepository.save(user);
 
         Doctor doctor = new Doctor();
         doctor.setUser(savedUser);

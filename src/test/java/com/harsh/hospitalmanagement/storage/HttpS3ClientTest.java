@@ -364,4 +364,32 @@ class HttpS3ClientTest {
         assertThat(auth).contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date");
         assertThat(auth).contains("Signature=");
     }
+
+    @Test
+    void doesNotFollowHttpRedirectsWithSignedHeaders() throws Exception {
+        AtomicReference<Boolean> followedRedirect = new AtomicReference<>(false);
+        server.createContext("/redirect-bucket/doc.bin", exchange -> {
+            exchange.getResponseHeaders().add("Location", "http://127.0.0.1:" + port + "/hijacked-target");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        server.createContext("/hijacked-target", exchange -> {
+            followedRedirect.set(true);
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+
+        HttpS3Client client = new HttpS3Client(
+                "http://127.0.0.1:" + port,
+                "us-east-1",
+                "TEST_ACCESS_KEY",
+                "TEST_SECRET_KEY"
+        );
+
+        assertThatThrownBy(() -> client.getObject("redirect-bucket", "doc.bin"))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("302");
+        assertThat(followedRedirect.get()).isFalse();
+    }
 }

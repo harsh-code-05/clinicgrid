@@ -2,12 +2,14 @@ package com.harsh.hospitalmanagement.controller;
 
 import com.harsh.hospitalmanagement.entity.Specialization;
 import com.harsh.hospitalmanagement.service.SpecializationService;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 
 @RestController
+@ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 @RequestMapping("/api/specializations")
 public class SpecializationController {
 

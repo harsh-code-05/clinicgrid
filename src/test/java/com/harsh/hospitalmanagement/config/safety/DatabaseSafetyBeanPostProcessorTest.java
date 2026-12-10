@@ -4,6 +4,7 @@ import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean;
@@ -15,6 +16,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
@@ -350,16 +353,23 @@ class DatabaseSafetyBeanPostProcessorTest {
 
     @Test
     @DisplayName("Production environment permits valid Neon cloud PostgreSQL DataSource")
-    void postProcessorWithProdEnvironmentPermitsNeonDataSource() {
+    void postProcessorWithProdEnvironmentPermitsNeonDataSource(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
         MockEnvironment prodEnv = new MockEnvironment();
         prodEnv.setActiveProfiles("prod");
         postProcessor.setEnvironment(prodEnv);
 
         HikariDataSource ds = new HikariDataSource();
         ds.setJdbcUrl("jdbc:postgresql://ep-round-flower-12345.us-east-2.aws.neon.tech:5432/neondb?sslmode=require");
+        var ca = java.nio.file.Files.createFile(temp.resolve("fixture-ca.pem"));
+        prodEnv.setProperty("spring.datasource.url", ds.getJdbcUrl());
+        prodEnv.setProperty(JdbcTls.CA_FILE, ca.toString());
+        ds.addDataSourceProperty("sslfactory", "ignored-test-override");
 
         assertThatCode(() -> postProcessor.postProcessBeforeInitialization(ds, "dataSource"))
                 .doesNotThrowAnyException();
+        assertThat(ds.getJdbcUrl()).doesNotContain("sslmode");
+        assertThat(ds.getDataSourceProperties()).containsEntry("sslmode", "verify-full")
+                .containsEntry("sslrootcert", ca.toString()).doesNotContainKey("sslfactory");
     }
 
     @Test
@@ -693,6 +703,114 @@ class DatabaseSafetyBeanPostProcessorTest {
         assertThatThrownBy(() -> isolatedPostProcessor.postProcessBeforeInitialization(validUrlDs, "dataSource"))
                 .isInstanceOf(DatabaseSafetyException.class)
                 .hasMessageContaining("CRITICAL PRODUCTION SAFETY VIOLATION");
+    }
+
+    @Test
+    @DisplayName("Production profile enforces JDBC CA file, trims URLs, and rejects mismatched primary URLs")
+    void prodProfileEnforcesCaFileAndPrimaryEndpointMatch(@TempDir Path tempDir) throws Exception {
+        Path ca = Files.createFile(tempDir.resolve("neon-root.crt"));
+        String baseUrl = "jdbc:postgresql://ep-fixture.invalid:5432/clinicgrid_prod_fixture";
+
+        MockEnvironment missingCaEnv = new MockEnvironment();
+        missingCaEnv.setActiveProfiles("prod");
+        missingCaEnv.setProperty("spring.datasource.url", baseUrl + "?sslmode=verify-full");
+        postProcessor.setEnvironment(missingCaEnv);
+
+        HikariDataSource missingCaDs = new HikariDataSource();
+        missingCaDs.setJdbcUrl(baseUrl + "?sslmode=verify-full");
+        assertThatThrownBy(() -> postProcessor.postProcessBeforeInitialization(missingCaDs, "dataSource"))
+                .isInstanceOf(DatabaseSafetyException.class)
+                .hasMessageContaining(JdbcTls.CA_FILE);
+
+        MockEnvironment mismatchedPrimaryEnv = new MockEnvironment();
+        mismatchedPrimaryEnv.setActiveProfiles("prod");
+        mismatchedPrimaryEnv.setProperty("spring.datasource.url", "jdbc:postgresql://other-host.invalid:5432/clinicgrid_prod_fixture");
+        mismatchedPrimaryEnv.setProperty(JdbcTls.CA_FILE, ca.toString());
+        postProcessor.setEnvironment(mismatchedPrimaryEnv);
+
+        HikariDataSource mismatchedDs = new HikariDataSource();
+        mismatchedDs.setJdbcUrl(baseUrl + "?sslmode=verify-full");
+        assertThatThrownBy(() -> postProcessor.postProcessBeforeInitialization(mismatchedDs, "dataSource"))
+                .isInstanceOf(DatabaseSafetyException.class)
+                .hasMessageContaining("same configured endpoint and database");
+
+        MockEnvironment validEnv = new MockEnvironment();
+        validEnv.setActiveProfiles("prod");
+        validEnv.setProperty("spring.datasource.url", "  " + baseUrl + "?sslmode=verify-full  ");
+        validEnv.setProperty(JdbcTls.CA_FILE, ca.toString());
+        postProcessor.setEnvironment(validEnv);
+
+        HikariDataSource validDs = new HikariDataSource();
+        validDs.setJdbcUrl("  " + baseUrl + "?sslmode=verify-full&prepareThreshold=0  ");
+        assertThat(postProcessor.postProcessBeforeInitialization(validDs, "dataSource")).isSameAs(validDs);
+        assertThat(postProcessor.postProcessAfterInitialization(validDs, "dataSource")).isSameAs(validDs);
+        assertThat(validDs.getJdbcUrl()).isEqualTo(baseUrl + "?prepareThreshold=0");
+        assertThat(validDs.getDataSourceProperties())
+                .containsEntry("sslmode", "verify-full")
+                .containsEntry("sslrootcert", ca.toString())
+                .containsEntry("gssEncMode", "disable");
+    }
+
+    @Test
+    @DisplayName("Production profile allows CA paths under directories named hospital_management and detects post-init TLS tampering")
+    void prodProfileAllowsHospitalManagementInCaPathAndVerifiesAfterInit(@TempDir Path tempDir) throws Exception {
+        Path nested = Files.createDirectories(tempDir.resolve("hospital_management"));
+        Path ca = Files.createFile(nested.resolve("neon-ca.pem"));
+        String baseUrl = "jdbc:postgresql://ep-fixture.invalid:5432/clinicgrid_prod_fixture";
+
+        MockEnvironment prodEnv = new MockEnvironment();
+        prodEnv.setActiveProfiles("prod");
+        prodEnv.setProperty("spring.datasource.url", baseUrl + "?sslmode=verify-full");
+        prodEnv.setProperty(JdbcTls.CA_FILE, ca.toString());
+        postProcessor.setEnvironment(prodEnv);
+
+        HikariDataSource ds = new HikariDataSource();
+        ds.setJdbcUrl(baseUrl + "?sslmode=verify-full");
+        assertThat(postProcessor.postProcessBeforeInitialization(ds, "dataSource")).isSameAs(ds);
+        assertThat(postProcessor.postProcessAfterInitialization(ds, "dataSource")).isSameAs(ds);
+
+        ds.addDataSourceProperty("sslmode", "disable");
+        assertThatThrownBy(() -> postProcessor.postProcessAfterInitialization(ds, "dataSource"))
+                .isInstanceOf(DatabaseSafetyException.class)
+                .hasMessageContaining("verified TLS");
+    }
+
+    @Test
+    @DisplayName("Production profile rejects non-Hikari, wrapped underlying DataSource, and dataSourceClassName configurations")
+    void prodProfileRejectsNonHikariAndWrappedOrClassNameDataSources(@TempDir Path tempDir) throws Exception {
+        Path ca = Files.createFile(tempDir.resolve("neon-ca.pem"));
+        String baseUrl = "jdbc:postgresql://ep-fixture.invalid:5432/clinicgrid_prod_fixture";
+
+        MockEnvironment prodEnv = new MockEnvironment();
+        prodEnv.setActiveProfiles("prod");
+        prodEnv.setProperty("spring.datasource.url", baseUrl + "?sslmode=verify-full");
+        prodEnv.setProperty(JdbcTls.CA_FILE, ca.toString());
+        postProcessor.setEnvironment(prodEnv);
+
+        DataSource nonHikari = createDummyDataSource(baseUrl + "?sslmode=verify-full");
+        assertThatThrownBy(() -> postProcessor.postProcessBeforeInitialization(nonHikari, "dataSource"))
+                .isInstanceOf(DatabaseSafetyException.class)
+                .hasMessageContaining("could not be statically validated");
+
+        var simpleDs = new org.springframework.jdbc.datasource.SimpleDriverDataSource();
+        simpleDs.setUrl(baseUrl + "?sslmode=verify-full");
+        assertThatThrownBy(() -> postProcessor.postProcessBeforeInitialization(simpleDs, "dataSource"))
+                .isInstanceOf(DatabaseSafetyException.class)
+                .hasMessageContaining("primary Hikari pool");
+
+        HikariDataSource wrappedDs = new HikariDataSource();
+        wrappedDs.setJdbcUrl(baseUrl + "?sslmode=verify-full");
+        wrappedDs.setDataSource(createDummyDataSource(baseUrl + "?sslmode=verify-full"));
+        assertThatThrownBy(() -> postProcessor.postProcessBeforeInitialization(wrappedDs, "dataSource"))
+                .isInstanceOf(DatabaseSafetyException.class);
+
+        HikariDataSource classNameDs = new HikariDataSource();
+        classNameDs.setDataSourceClassName("org.postgresql.ds.PGSimpleDataSource");
+        classNameDs.addDataSourceProperty("serverName", "ep-fixture.invalid");
+        classNameDs.addDataSourceProperty("portNumber", "5432");
+        classNameDs.addDataSourceProperty("databaseName", "clinicgrid_prod_fixture");
+        assertThatThrownBy(() -> postProcessor.postProcessBeforeInitialization(classNameDs, "dataSource"))
+                .isInstanceOf(DatabaseSafetyException.class);
     }
 
     private static DataSource createDummyDataSource(String url) {

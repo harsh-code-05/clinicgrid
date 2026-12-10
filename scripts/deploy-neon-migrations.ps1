@@ -182,13 +182,23 @@ $steps = for ($i = 0; $i -lt $expectedMigrations.Count; $i++) {
     [pscustomobject]@{ Version = $entry.version; Id = $entry.id; Sha256 = $entry.sha256; Body = $body; Verify = $verify }
 }
 
+$runtimeAclPolicy = Read-ReviewedSql @{ path = 'scripts/neon-runtime-privileges.sql'; sha256 = '4e2ca4f4b6d938cc030e905f930f8657d35ff7424ed5502144ccbc94e83502af' } 'scripts/neon-runtime-privileges.sql'
+$identityAclPolicy = Read-ReviewedSql @{ path = 'scripts/neon-identity-write-boundary.sql'; sha256 = '09f8acb4c09208988e67009d67b4044c41370d6bd5f3f28e2303278135128d5e' } 'scripts/neon-identity-write-boundary.sql'
+
+# Preserve the historical policy bytes and pin. The identity policy exclusively manages public.users.
+$legacyUsersRule = "            ('public', 'users', 'SELECT, INSERT, UPDATE, DELETE', 'legacy', NULL),"
+if ([regex]::Matches($runtimeAclPolicy, [regex]::Escape($legacyUsersRule)).Count -ne 1) {
+    throw 'The pinned base ACL policy must contain exactly one legacy users rule.'
+}
+$runtimeAclPolicy = $runtimeAclPolicy.Replace($legacyUsersRule, '')
+
 if ($OnlyVersion -and $OnlyVersion -ne $steps[-1].Version) {
     throw 'OnlyVersion must select the final migration in the canonical manifest.'
 }
 Write-Output "Successfully verified $($steps.Count) canonical migrations and SHA-256 byte checksums against manifest."
 
 if ($ValidateOnly) {
-    Write-Output "Validation passed. Preflight checks and manifest integrity confirmed."
+    Write-Output "Validation passed. Preflight checks, migration manifest and runtime privilege policy integrity confirmed."
     exit 0
 }
 
@@ -317,137 +327,6 @@ CREATE TABLE hms_migration.migration_ledger (
 REVOKE ALL ON SCHEMA hms_migration FROM PUBLIC;
 '@
 
-# Runtime role grants applied after migrations complete
-$runtimeRoleGrants = @'
-DO $grants$
-BEGIN
-    -- Grant runtime role schema usage and table DML on public schema
-    GRANT USAGE ON SCHEMA public TO "{0}";
-    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "{0}";
-    GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO "{0}";
-    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "{0}";
-    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO "{0}";
-
-    -- Grant runtime role read-only access to migration metadata for release attestation
-    GRANT USAGE ON SCHEMA hms_migration TO "{0}";
-    GRANT SELECT ON hms_migration.release_target TO "{0}";
-    GRANT SELECT ON hms_migration.migration_ledger TO "{0}";
-    REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA hms_migration FROM "{0}";
-    REVOKE CREATE ON SCHEMA hms_migration FROM "{0}";
-
-    -- Grant runtime role database CONNECT and TEMPORARY privileges for catalog digest session verification
-    EXECUTE format('GRANT CONNECT, TEMPORARY ON DATABASE %I TO %I', current_database(), '{0}');
-END;
-$grants$;
-'@ -f $ApplicationUser
-
-# Shared least-privilege attestation verification matching ReleaseAttestationGate
-$runtimeRoleVerification = @'
-DO $runtime_role_verify$
-DECLARE
-    tbl record;
-    seq record;
-BEGIN
-    IF NOT has_database_privilege('{0}', current_database(), 'CONNECT')
-       OR NOT has_database_privilege('{0}', current_database(), 'TEMP')
-       OR has_database_privilege('{0}', current_database(), 'CREATE')
-       OR NOT has_schema_privilege('{0}', 'public', 'USAGE')
-       OR NOT has_schema_privilege('{0}', 'hms_migration', 'USAGE')
-       OR NOT has_table_privilege('{0}', 'hms_migration.release_target', 'SELECT')
-       OR NOT has_table_privilege('{0}', 'hms_migration.migration_ledger', 'SELECT')
-       OR has_table_privilege('{0}', 'hms_migration.release_target', 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
-       OR has_table_privilege('{0}', 'hms_migration.migration_ledger', 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
-       OR EXISTS (
-           SELECT 1 FROM pg_catalog.pg_roles r
-           WHERE (r.rolname = '{0}'
-                  OR pg_catalog.pg_has_role('{0}', r.oid, 'USAGE')
-                  OR pg_catalog.pg_has_role('{0}', r.oid, 'SET')
-                  OR pg_catalog.pg_has_role('{0}', r.oid, 'MEMBER'))
-             AND (
-                 r.rolsuper
-                 OR r.rolcreatedb
-                 OR r.rolcreaterole
-                 OR r.rolreplication
-                 OR r.rolbypassrls
-                 OR EXISTS (
-                     SELECT 1 FROM pg_catalog.pg_database d
-                     WHERE d.datname = current_database()
-                       AND (d.datdba = r.oid
-                            OR has_database_privilege(r.oid, current_database(), 'CREATE'))
-                 )
-                 OR EXISTS (
-                     SELECT 1 FROM pg_catalog.pg_namespace n
-                     WHERE n.nspname NOT LIKE 'pg!_%' ESCAPE '!'
-                       AND n.nspname <> 'information_schema'
-                       AND (n.nspowner = r.oid
-                            OR has_schema_privilege(r.oid, n.nspname, 'CREATE'))
-                 )
-                 OR EXISTS (
-                     SELECT 1 FROM pg_catalog.pg_class c
-                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                     WHERE n.nspname NOT LIKE 'pg!_%' ESCAPE '!'
-                       AND n.nspname <> 'information_schema'
-                       AND c.relowner = r.oid
-                 )
-                 OR EXISTS (
-                     SELECT 1 FROM pg_catalog.pg_proc p
-                     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-                     WHERE n.nspname NOT LIKE 'pg!_%' ESCAPE '!'
-                       AND n.nspname <> 'information_schema'
-                       AND p.proowner = r.oid
-                 )
-                 OR EXISTS (
-                     SELECT 1 FROM pg_catalog.pg_type t
-                     JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
-                     WHERE n.nspname NOT LIKE 'pg!_%' ESCAPE '!'
-                       AND n.nspname <> 'information_schema'
-                       AND t.typowner = r.oid
-                 )
-                 OR has_table_privilege(r.oid, 'hms_migration.release_target', 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
-                 OR has_table_privilege(r.oid, 'hms_migration.migration_ledger', 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
-                 OR EXISTS (
-                     SELECT 1
-                     FROM pg_catalog.pg_attribute a
-                     WHERE a.attrelid IN ('hms_migration.release_target'::regclass, 'hms_migration.migration_ledger'::regclass)
-                       AND a.attnum > 0
-                       AND NOT a.attisdropped
-                       AND (has_column_privilege(r.oid, a.attrelid, a.attnum, 'INSERT')
-                            OR has_column_privilege(r.oid, a.attrelid, a.attnum, 'UPDATE')
-                            OR has_column_privilege(r.oid, a.attrelid, a.attnum, 'REFERENCES'))
-                 )
-             )
-       ) THEN
-        RAISE EXCEPTION 'Application runtime role "{0}" fails least-privilege attestation requirements';
-    END IF;
-    FOR tbl IN
-        SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS fqname
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
-    LOOP
-        IF NOT has_table_privilege('{0}', tbl.fqname, 'SELECT')
-           OR NOT has_table_privilege('{0}', tbl.fqname, 'INSERT')
-           OR NOT has_table_privilege('{0}', tbl.fqname, 'UPDATE')
-           OR NOT has_table_privilege('{0}', tbl.fqname, 'DELETE') THEN
-            RAISE EXCEPTION 'Application runtime role "{0}" lacks DML privileges on %', tbl.fqname;
-        END IF;
-    END LOOP;
-    FOR seq IN
-        SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS fqname
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public' AND c.relkind = 'S'
-    LOOP
-        IF NOT has_sequence_privilege('{0}', seq.fqname, 'USAGE')
-           OR NOT has_sequence_privilege('{0}', seq.fqname, 'SELECT')
-           OR NOT has_sequence_privilege('{0}', seq.fqname, 'UPDATE') THEN
-            RAISE EXCEPTION 'Application runtime role "{0}" lacks sequence privileges on %', seq.fqname;
-        END IF;
-    END LOOP;
-END;
-$runtime_role_verify$;
-'@ -f $ApplicationUser
-
 $payload = [Text.StringBuilder]::new()
 [void]$payload.AppendLine($targetPreflight)
 [void]$payload.AppendLine($digestSql)
@@ -455,6 +334,10 @@ foreach ($step in $steps) {
     [void]$payload.AppendLine("INSERT INTO pg_temp.hms_expected_migration VALUES ($($step.Version), '$($step.Id)', '$($step.Sha256)');")
 }
 [void]$payload.AppendLine($preflight)
+[void]$payload.AppendLine($runtimeAclPolicy)
+[void]$payload.AppendLine($identityAclPolicy)
+[void]$payload.AppendLine("SELECT pg_temp.hms_runtime_acl_preflight('$ApplicationUser');")
+[void]$payload.AppendLine("SELECT pg_temp.hms_identity_roles('$ApplicationUser');")
 if ($OnlyVersion) {
     $singleMigrationPreflight = @'
 DO $single_migration$
@@ -494,10 +377,22 @@ END;
 $single_migration$;
 '@ -f $OnlyVersion
     [void]$payload.AppendLine($singleMigrationPreflight)
-    [void]$payload.AppendLine($runtimeRoleVerification)
+    # The single-migration mode remains verify-only for privileges.
+    [void]$payload.AppendLine("SELECT pg_temp.hms_runtime_acl_defaults('$ApplicationUser', false);")
+    [void]$payload.AppendLine("SELECT pg_temp.hms_runtime_acl('$ApplicationUser', false);")
+    [void]$payload.AppendLine("SELECT pg_temp.hms_identity_acl('$ApplicationUser', false);")
     $applySteps = @($steps[-1])
 } else {
+    # Fresh and older targets may create tables in an earlier transaction.
+    [void]$payload.AppendLine('\if :hms_bootstrap')
+    [void]$payload.AppendLine('\set hms_cleanup_defaults_early true')
+    [void]$payload.AppendLine('\else')
+    [void]$payload.AppendLine("SELECT NOT EXISTS (SELECT 1 FROM hms_migration.migration_ledger WHERE version = $($steps.Count - 1)) AS hms_cleanup_defaults_early \gset")
+    [void]$payload.AppendLine('\endif')
     [void]$payload.AppendLine('BEGIN;')
+    [void]$payload.AppendLine('\if :hms_cleanup_defaults_early')
+    [void]$payload.AppendLine("SELECT pg_temp.hms_runtime_acl_defaults('$ApplicationUser', true);")
+    [void]$payload.AppendLine('\endif')
     [void]$payload.AppendLine('\if :hms_bootstrap')
     [void]$payload.AppendLine($metadata)
     [void]$payload.AppendLine('\endif')
@@ -507,6 +402,10 @@ $single_migration$;
 foreach ($step in $applySteps) {
     if ($step.Version -ne 1) { [void]$payload.AppendLine('BEGIN;') }
     if ($OnlyVersion) { [void]$payload.AppendLine("SET LOCAL lock_timeout TO '2s';") }
+    if ($step.Version -eq $steps.Count -and !$OnlyVersion) {
+        # Keep default cleanup and final privileges in the same transaction on v9/v10 targets.
+        [void]$payload.AppendLine("SELECT pg_temp.hms_runtime_acl_defaults('$ApplicationUser', true);")
+    }
     [void]$payload.AppendLine("SELECT NOT EXISTS (SELECT 1 FROM hms_migration.migration_ledger WHERE version = $($step.Version)) AS hms_apply \gset")
     [void]$payload.AppendLine('\if :hms_apply')
     [void]$payload.AppendLine("\echo Applying $($step.Id)")
@@ -517,20 +416,25 @@ foreach ($step in $applySteps) {
     }
     [void]$payload.AppendLine("INSERT INTO hms_migration.migration_ledger (version, migration_id, sha256, catalog_sha256) VALUES ($($step.Version), '$($step.Id)', '$($step.Sha256)', pg_temp.hms_catalog_digest());")
     [void]$payload.AppendLine('\endif')
+    if ($step.Version -eq $steps.Count) {
+        # Reconcile and verify before the final ledger entry can commit.
+        $reconcile = if ($OnlyVersion) { 'false' } else { 'true' }
+        [void]$payload.AppendLine("SELECT pg_temp.hms_runtime_acl_preflight('$ApplicationUser');")
+        [void]$payload.AppendLine("SELECT pg_temp.hms_runtime_acl_defaults('$ApplicationUser', false);")
+        [void]$payload.AppendLine("SELECT pg_temp.hms_runtime_acl('$ApplicationUser', $reconcile);")
+        [void]$payload.AppendLine("SELECT pg_temp.hms_identity_acl('$ApplicationUser', $reconcile);")
+    }
     [void]$payload.AppendLine('COMMIT;')
 }
 
 [void]$payload.AppendLine('BEGIN READ ONLY;')
 [void]$payload.AppendLine($releaseVerify)
 foreach ($step in $steps) { [void]$payload.AppendLine($step.Verify) }
+[void]$payload.AppendLine("SELECT pg_temp.hms_runtime_acl_preflight('$ApplicationUser');")
+[void]$payload.AppendLine("SELECT pg_temp.hms_runtime_acl_defaults('$ApplicationUser', false);")
+[void]$payload.AppendLine("SELECT pg_temp.hms_runtime_acl('$ApplicationUser', false);")
+[void]$payload.AppendLine("SELECT pg_temp.hms_identity_acl('$ApplicationUser', false);")
 [void]$payload.AppendLine('COMMIT;')
-
-if (!$OnlyVersion) {
-    [void]$payload.AppendLine('BEGIN;')
-    [void]$payload.AppendLine($runtimeRoleGrants)
-    [void]$payload.AppendLine($runtimeRoleVerification)
-    [void]$payload.AppendLine('COMMIT;')
-}
 
 [void]$payload.AppendLine('\echo HMS Neon deployment migration and release verification complete.')
 

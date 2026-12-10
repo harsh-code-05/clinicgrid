@@ -58,15 +58,21 @@ class DisposablePostgresValidationTest {
                             () -> target.attestedDataSource(true), definition -> definition.setDestroyMethodName("close"));
                     genericContext.addBeanFactoryPostProcessor(factory -> {
                         var definitions = (BeanDefinitionRegistry) factory;
-                        // Hibernate validates the schema. Startup seeders are separate database writers.
-                        definitions.removeBeanDefinition("adminInitializer");
-                        definitions.removeBeanDefinition("specializationInitializer");
+                        // Hibernate validates the schema; startup seeders are retired from normal boot.
+                        if (definitions.containsBeanDefinition("adminInitializer")) {
+                            definitions.removeBeanDefinition("adminInitializer");
+                        }
+                        if (definitions.containsBeanDefinition("specializationInitializer")) {
+                            definitions.removeBeanDefinition("specializationInitializer");
+                        }
                     });
                 })
                 .run()) {
             assertThat(context.isRunning()).isTrue();
             assertThat(context.containsBean("adminInitializer")).isFalse();
             assertThat(context.containsBean("specializationInitializer")).isFalse();
+            assertThat(context.containsBean("oneShotProvisioningRunner")).isFalse();
+            assertThat(context.containsBean("startupCatalogVerificationGate")).isTrue();
             assertThat(context.containsBean("documentStorage")).isFalse();
 
             var repositories = context.getBeansOfType(Repository.class);
@@ -132,8 +138,12 @@ class DisposablePostgresValidationTest {
                             .initializers(application -> ((GenericApplicationContext) application)
                                     .addBeanFactoryPostProcessor(factory -> {
                                         var definitions = (BeanDefinitionRegistry) factory;
-                                        definitions.removeBeanDefinition("adminInitializer");
-                                        definitions.removeBeanDefinition("specializationInitializer");
+                                        if (definitions.containsBeanDefinition("adminInitializer")) {
+                                            definitions.removeBeanDefinition("adminInitializer");
+                                        }
+                                        if (definitions.containsBeanDefinition("specializationInitializer")) {
+                                            definitions.removeBeanDefinition("specializationInitializer");
+                                        }
                                     }))
                             .run()
                             .close())

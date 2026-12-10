@@ -107,6 +107,21 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
     public Object postProcessBeforeInitialization(Object bean, String beanName) throws BeansException {
         if (bean instanceof DataSource dataSource) {
             validateDataSourceBean(dataSource, beanName);
+            if (isProduction()) {
+                if (!(dataSource instanceof HikariDataSource hikari)) {
+                    throw new DatabaseSafetyException("Production JDBC TLS requires a PostgreSQL URL backed by the primary Hikari pool");
+                }
+                String jdbcUrl = hikari.getJdbcUrl() != null ? hikari.getJdbcUrl().trim() : null;
+                if (jdbcUrl == null || !jdbcUrl.startsWith("jdbc:postgresql://") || hikari.getDataSource() != null
+                        || org.springframework.util.StringUtils.hasText(hikari.getDataSourceClassName())) {
+                    throw new DatabaseSafetyException("Production JDBC TLS requires a PostgreSQL URL backed by the primary Hikari pool");
+                }
+                String primary = environment.getProperty("spring.datasource.url");
+                if (primary == null || !primary.trim().split("\\?", 2)[0].equals(jdbcUrl.split("\\?", 2)[0])) {
+                    throw new DatabaseSafetyException("Primary and identity JDBC connections require the same configured endpoint and database");
+                }
+                JdbcTls.configurePool(hikari, environment);
+            }
         } else if (bean instanceof LocalContainerEntityManagerFactoryBean emf) {
             validateEntityManagerFactoryBean(emf, beanName);
         }
@@ -117,6 +132,12 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
     public Object postProcessAfterInitialization(Object bean, String beanName) throws BeansException {
         if (bean instanceof DataSource dataSource) {
             validateDataSourceBean(dataSource, beanName);
+            if (isProduction()) {
+                if (!(dataSource instanceof HikariDataSource hikari)) {
+                    throw new DatabaseSafetyException("Production JDBC TLS requires a PostgreSQL URL backed by the primary Hikari pool");
+                }
+                JdbcTls.assertPoolVerified(hikari, environment);
+            }
             verifyIsolatedDataSourceLiveIfApplicable(dataSource, beanName);
         } else if (bean instanceof LocalContainerEntityManagerFactoryBean emf) {
             validateEntityManagerFactoryBean(emf, beanName);
@@ -197,6 +218,9 @@ public class DatabaseSafetyBeanPostProcessor implements BeanPostProcessor, Prior
         // 1. Inspect all Hikari dataSourceProperties for any reference to forbidden production database
         if (dsProps != null) {
             for (String propName : dsProps.stringPropertyNames()) {
+                if ("sslrootcert".equalsIgnoreCase(propName)) {
+                    continue;
+                }
                 String val = dsProps.getProperty(propName);
                 if (val != null && val.toLowerCase(Locale.ROOT).contains(DatabaseSafetyValidator.FORBIDDEN_DATABASE_NAME)) {
                     throw new DatabaseSafetyException(

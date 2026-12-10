@@ -121,8 +121,12 @@ public final class PostgresTestTarget {
     HikariDataSource attestedDataSource(boolean readOnly) {
         HikariDataSource dataSource = dataSource(url(), user, password, "org.postgresql.Driver");
         dataSource.setReadOnly(readOnly);
-        dataSource.addDataSourceProperty("sslmode", "disable");
-        dataSource.addDataSourceProperty("gssEncMode", "disable");
+        if (System.getenv(JdbcTls.CA_FILE) != null) {
+            JdbcTls.configurePool(dataSource, new org.springframework.core.env.StandardEnvironment());
+        } else {
+            dataSource.addDataSourceProperty("sslmode", "disable");
+            dataSource.addDataSourceProperty("gssEncMode", "disable");
+        }
         dataSource.addDataSourceProperty("connectTimeout", "5");
         try {
             verify(dataSource);

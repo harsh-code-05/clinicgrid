@@ -2,6 +2,7 @@ package com.harsh.hospitalmanagement.exception;
 
 import com.harsh.hospitalmanagement.config.SensitiveResponseHeaders;
 import org.hibernate.exception.ConstraintViolationException;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -21,6 +22,7 @@ import java.util.Locale;
 import java.util.Map;
 
 @RestControllerAdvice
+@ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 public class GlobalExceptionHandler {
 
     private static final String CONFIRMED_SLOT_UNIQUE_INDEX = "uq_appointments_confirmed_slot";

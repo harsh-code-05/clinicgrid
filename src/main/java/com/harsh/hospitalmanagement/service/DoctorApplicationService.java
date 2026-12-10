@@ -45,6 +45,8 @@ public class DoctorApplicationService {
     private EntityManager entityManager;
     @Autowired(required = false)
     private HttpSessionRevocationRegistry sessionRevocationRegistry;
+    @Autowired(required = false)
+    private DatabaseIdentityWrites identityWrites;
 
     @Autowired
     public DoctorApplicationService(
@@ -96,7 +98,7 @@ public class DoctorApplicationService {
         user.setEmail(normalizedEmail);
         user.setPassword(passwordEncoder.encode(request.getPassword()));
         user.setRole(Role.PATIENT);
-        user = userRepository.save(user);
+        user = identityWrites != null ? identityWrites.registerPatient(user) : userRepository.save(user);
 
         DoctorApplication application = new DoctorApplication();
         application.setUser(user);
@@ -124,6 +126,9 @@ public class DoctorApplicationService {
 
         if (user.getRole() == Role.DOCTOR) {
             throw new BadRequestException("User is already a doctor");
+        }
+        if (user.getRole() != Role.PATIENT) {
+            throw new ForbiddenException("Only patient accounts can submit a doctor application");
         }
 
         if (doctorApplicationRepository.existsByUser_IdAndStatus(user.getId(), ApplicationStatus.PENDING)) {
@@ -204,10 +209,9 @@ public class DoctorApplicationService {
         User adminUser = requireAdminUser(adminId, "Only admins can approve doctor applications");
         verifyLiveAdminRole(adminId, activeSessionCheck, "Only admins can approve doctor applications");
 
+        requireDoctorApplicant(lockedApplicant);
         Doctor doctor = existingDoctor != null ? existingDoctor : newDoctorProfile(lockedApplicant);
-
-        lockedApplicant.setRole(Role.DOCTOR);
-        userRepository.save(lockedApplicant);
+        changeApplicantRole(id, adminId, lockedApplicant, Role.DOCTOR, activeSessionCheck);
 
         // Create or update the Doctor profile using data from the application
         doctor.setSpecialization(application.getSpecialization());
@@ -253,12 +257,33 @@ public class DoctorApplicationService {
     }
 
     private User lockAndRefreshUser(Long userId) {
+        if (identityWrites != null) {
+            return identityWrites.lockUser(userId, true)
+                    .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+        }
         User locked = userRepository.findByIdForUpdate(userId)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
         if (entityManager != null && entityManager.contains(locked)) {
             entityManager.refresh(locked);
         }
         return locked;
+    }
+
+    private static void requireDoctorApplicant(User applicant) {
+        if (applicant == null || applicant.getRole() == Role.ADMIN) {
+            throw new ForbiddenException("An administrator account cannot be reviewed as a doctor applicant");
+        }
+    }
+
+    private void changeApplicantRole(long applicationId, long adminId, User applicant, Role role,
+                                     BooleanSupplier activeSessionCheck) {
+        if (identityWrites != null) {
+            identityWrites.changeApplicantRole(applicationId, adminId, applicant, role,
+                    () -> requireActiveAdminSession(activeSessionCheck));
+        } else {
+            applicant.setRole(role);
+            userRepository.save(applicant);
+        }
     }
 
     private static Doctor newDoctorProfile(User applicant) {
@@ -306,9 +331,10 @@ public class DoctorApplicationService {
                 }
             }
             User lockedApplicant = applicantId != null ? lockAndRefreshUser(applicantId) : applicant;
+            requireDoctorApplicant(lockedApplicant);
             if (lockedApplicant.getRole() == Role.DOCTOR) {
-                lockedApplicant.setRole(Role.PATIENT);
-                userRepository.save(lockedApplicant);
+                verifyLiveAdminRole(adminId, activeSessionCheck, "Only admins can reject doctor applications");
+                changeApplicantRole(id, adminId, lockedApplicant, Role.PATIENT, activeSessionCheck);
             }
         }
         User adminUser = requireAdminUser(adminId, "Only admins can reject doctor applications");

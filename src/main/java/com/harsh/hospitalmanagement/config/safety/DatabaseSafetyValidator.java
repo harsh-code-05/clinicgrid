@@ -193,6 +193,141 @@ public final class DatabaseSafetyValidator {
         return override != null ? override : System.getenv();
     }
 
+    /**
+     * Resolves an environment variable across Spring's Environment and the active process environment,
+     * honoring thread-scoped test overrides without leaking ambient host OS environment variables.
+     */
+    public static String resolveProcessEnv(org.springframework.core.env.Environment environment, String name) {
+        if (name == null || name.isBlank()) {
+            return null;
+        }
+        Map<String, String> testOverride = TEST_PROCESS_ENV.get();
+        if (testOverride != null) {
+            if (environment instanceof ConfigurableEnvironment configurable) {
+                for (org.springframework.core.env.PropertySource<?> source : configurable.getPropertySources()) {
+                    if (org.springframework.core.env.StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME
+                            .equals(source.getName())) {
+                        continue;
+                    }
+                    Object value = source.getProperty(name);
+                    if (value != null) {
+                        return String.valueOf(value);
+                    }
+                }
+            }
+            return testOverride.get(name);
+        }
+        if (environment != null) {
+            String value = environment.getProperty(name);
+            if (value != null) {
+                return value;
+            }
+        }
+        return System.getenv(name);
+    }
+
+    /**
+     * Collects key-ring variables matching {@code prefix} or {@code exactNames} from Spring's Environment
+     * and process environment, honoring thread-scoped test overrides without leaking ambient OS variables.
+     */
+    public static Map<String, String> resolveKeyRingEnvironment(
+            org.springframework.core.env.Environment environment,
+            String prefix,
+            String... exactNames) {
+        Map<String, String> resolved = new java.util.LinkedHashMap<>();
+        Map<String, String> testOverride = TEST_PROCESS_ENV.get();
+        Map<String, String> baseEnv = testOverride != null ? testOverride : System.getenv();
+        Set<String> exact = exactNames == null ? Set.of() : Set.of(exactNames);
+
+        if (environment instanceof ConfigurableEnvironment configurable) {
+            List<org.springframework.core.env.PropertySource<?>> sources = new ArrayList<>();
+            configurable.getPropertySources().forEach(sources::add);
+            boolean appliedProcessEnv = false;
+            for (int i = sources.size() - 1; i >= 0; i--) {
+                org.springframework.core.env.PropertySource<?> source = sources.get(i);
+                String sourceName = source.getName();
+                if (org.springframework.core.env.StandardEnvironment
+                        .SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME.equals(sourceName)) {
+                    putMatchingEntries(resolved, baseEnv, prefix, exact);
+                    appliedProcessEnv = true;
+                    continue;
+                }
+                if (!isAllowedKeyRingSource(sourceName)) {
+                    continue;
+                }
+                if (!appliedProcessEnv && isHighestTestPropertySource(sourceName)) {
+                    // MockEnvironment / non-StandardEnvironment has no systemEnvironment source;
+                    // seed process/scoped env before applying explicit mock/inlined test overrides.
+                    putMatchingEntries(resolved, baseEnv, prefix, exact);
+                    appliedProcessEnv = true;
+                }
+                if (source instanceof org.springframework.core.env.EnumerablePropertySource<?> enumerable) {
+                    for (String key : enumerable.getPropertyNames()) {
+                        if (matchesKeyRingName(key, prefix, exact)) {
+                            Object val = source.getProperty(key);
+                            if (val != null) {
+                                resolved.put(key, String.valueOf(val));
+                            }
+                        }
+                    }
+                }
+            }
+            if (!appliedProcessEnv) {
+                putMatchingEntries(resolved, baseEnv, prefix, exact);
+            }
+        } else {
+            putMatchingEntries(resolved, baseEnv, prefix, exact);
+            if (environment != null) {
+                for (String key : exact) {
+                    String val = environment.getProperty(key);
+                    if (val != null) {
+                        resolved.put(key, val);
+                    }
+                }
+            }
+        }
+        return java.util.Collections.unmodifiableMap(resolved);
+    }
+
+    private static void putMatchingEntries(
+            Map<String, String> target,
+            Map<String, String> source,
+            String prefix,
+            Set<String> exact) {
+        if (source == null) {
+            return;
+        }
+        for (Map.Entry<String, String> entry : source.entrySet()) {
+            String key = entry.getKey();
+            if (matchesKeyRingName(key, prefix, exact) && entry.getValue() != null) {
+                target.put(key, entry.getValue());
+            }
+        }
+    }
+
+    private static boolean isAllowedKeyRingSource(String sourceName) {
+        if (sourceName == null) {
+            return false;
+        }
+        return "commandLineArgs".equals(sourceName)
+                || isHighestTestPropertySource(sourceName);
+    }
+
+    private static boolean isHighestTestPropertySource(String sourceName) {
+        return "test".equals(sourceName)
+                || "test-env".equals(sourceName)
+                || "Inlined Test Properties".equals(sourceName)
+                || "mockProperties".equals(sourceName)
+                || "Dynamic Test Properties".equals(sourceName);
+    }
+
+    private static boolean matchesKeyRingName(String key, String prefix, Set<String> exact) {
+        if (key == null) {
+            return false;
+        }
+        return (prefix != null && key.startsWith(prefix)) || exact.contains(key);
+    }
+
     static Map<String, String> pushProcessEnvForTest(Map<String, String> env) {
         Map<String, String> previous = TEST_PROCESS_ENV.get();
         TEST_PROCESS_ENV.set(env != null ? env : java.util.Collections.emptyMap());

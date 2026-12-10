@@ -41,14 +41,16 @@ public class DatabaseSafetyApplicationContextInitializer
     public void initialize(ConfigurableApplicationContext applicationContext) {
         log.debug("HMS Database Safety Initializer: initializing context safety gates...");
 
-        // 1. Immediate validation of existing environment
+        // 1. Immediate validation of existing environment and post-binding context type
         DatabaseSafetyValidator.validateEnvironment(applicationContext.getEnvironment());
+        StartupSafetyPolicy.validateContext(applicationContext);
 
         // 2. Register BeanFactoryPostProcessor: runs AFTER all dynamic property sources (@DynamicPropertySource)
         // are applied to the Environment, but BEFORE any singleton beans (DataSource, EntityManagerFactory) are instantiated.
         applicationContext.addBeanFactoryPostProcessor(beanFactory -> {
             log.debug("HMS Database Safety Initializer: validating environment in BeanFactoryPostProcessor before singleton creation...");
             DatabaseSafetyValidator.validateEnvironment(applicationContext.getEnvironment());
+            StartupSafetyPolicy.validateContext(applicationContext);
         });
 
         // 3. Register DatabaseSafetyBeanPostProcessor as an infrastructure BeanDefinition in the BeanDefinitionRegistry.
@@ -60,6 +62,7 @@ public class DatabaseSafetyApplicationContextInitializer
         applicationContext.addApplicationListener((ContextRefreshedEvent event) -> {
             if (event.getApplicationContext() == applicationContext) {
                 DatabaseSafetyValidator.validateEnvironment(applicationContext.getEnvironment());
+                StartupSafetyPolicy.validateContext(applicationContext);
             }
         });
     }

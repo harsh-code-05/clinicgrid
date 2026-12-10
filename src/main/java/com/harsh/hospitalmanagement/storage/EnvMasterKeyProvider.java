@@ -22,28 +22,35 @@ public final class EnvMasterKeyProvider implements MasterKeyProvider, AutoClosea
     private static final int REQUIRED_KEY_BYTES = 32;
 
     private final int activeVersion;
+    private final boolean allowEnvLookup;
     private final Map<Integer, byte[]> keys = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     public EnvMasterKeyProvider(int activeVersion, String activeKeySecret) throws IOException {
-        this(activeVersion, Map.of(activeVersion, activeKeySecret));
+        this(activeVersion, java.util.Collections.singletonMap(activeVersion, activeKeySecret), false);
     }
 
     public EnvMasterKeyProvider(int activeVersion, Map<Integer, String> keysByVersion) throws IOException {
+        this(activeVersion, keysByVersion, false);
+    }
+
+    private EnvMasterKeyProvider(int activeVersion, Map<Integer, String> keysByVersion, boolean allowEnvLookup)
+            throws IOException {
         if (activeVersion <= 0) {
             throw new IllegalArgumentException("Invalid active document master-key version: must be positive");
         }
         this.activeVersion = activeVersion;
+        this.allowEnvLookup = allowEnvLookup;
         if (keysByVersion == null || !keysByVersion.containsKey(activeVersion)) {
             throw new IllegalStateException("Missing master key for active version " + activeVersion);
         }
         for (Map.Entry<Integer, String> entry : keysByVersion.entrySet()) {
-            int ver = entry.getKey();
-            if (ver <= 0) {
+            Integer verObj = entry.getKey();
+            if (verObj == null || verObj <= 0) {
                 throw new IllegalArgumentException("Invalid master-key version: must be positive");
             }
             byte[] parsedKey = parseAndValidateKey(entry.getValue());
-            this.keys.put(ver, parsedKey);
+            this.keys.put(verObj, parsedKey);
         }
     }
 
@@ -51,27 +58,48 @@ public final class EnvMasterKeyProvider implements MasterKeyProvider, AutoClosea
         if (activeVersion <= 0) {
             throw new IllegalArgumentException("Invalid active document master-key version: must be positive");
         }
-        Map<Integer, String> versionMap = new ConcurrentHashMap<>();
-        for (Map.Entry<String, String> entry : envMap.entrySet()) {
-            String key = entry.getKey();
-            if (key.startsWith(ENV_VAR_PREFIX)) {
-                try {
-                    int ver = Integer.parseInt(key.substring(ENV_VAR_PREFIX.length()));
-                    versionMap.put(ver, entry.getValue());
-                } catch (NumberFormatException ignored) {
-                }
-            } else if ("HMS_DOCUMENT_MASTER_KEY".equals(key)) {
-                versionMap.putIfAbsent(1, entry.getValue());
-            }
-        }
-        if (versionMap.isEmpty() || !versionMap.containsKey(activeVersion)) {
+        Map<Integer, String> keysByVersion = configuredKeys(envMap, null);
+        if (!keysByVersion.containsKey(activeVersion)) {
             throw new IllegalStateException("No master key found for active version " + activeVersion);
         }
-        return new EnvMasterKeyProvider(activeVersion, versionMap);
+        return new EnvMasterKeyProvider(activeVersion, keysByVersion, false);
+    }
+
+    static Map<Integer, String> configuredKeys(Map<String, String> envMap, String v1Fallback) {
+        Map<String, String> safeEnv = envMap != null ? envMap : Map.of();
+        if (v1Fallback == null || v1Fallback.isBlank()) {
+            v1Fallback = safeEnv.get("HMS_DOCUMENT_MASTER_KEY");
+        }
+        Map<Integer, String> keys = new java.util.HashMap<>();
+        if (v1Fallback != null && !v1Fallback.isBlank()) {
+            keys.put(1, v1Fallback);
+        }
+        for (Map.Entry<String, String> entry : safeEnv.entrySet()) {
+            String envName = entry.getKey();
+            String value = entry.getValue();
+            if (envName != null && envName.startsWith(ENV_VAR_PREFIX) && value != null && !value.isBlank()) {
+                try {
+                    int version = Integer.parseInt(envName.substring(ENV_VAR_PREFIX.length()));
+                    if (version > 0 && envName.equals(ENV_VAR_PREFIX + version)) {
+                        keys.put(version, value);
+                    }
+                } catch (NumberFormatException ignored) {
+                    // Only canonical, positive integer versions participate in the key ring.
+                }
+            }
+        }
+        return keys;
     }
 
     public static EnvMasterKeyProvider fromEnvironment(int activeVersion) throws IOException {
-        return fromMap(System.getenv(), activeVersion);
+        if (activeVersion <= 0) {
+            throw new IllegalArgumentException("Invalid active document master-key version: must be positive");
+        }
+        Map<Integer, String> keysByVersion = configuredKeys(System.getenv(), null);
+        if (!keysByVersion.containsKey(activeVersion)) {
+            throw new IllegalStateException("No master key found for active version " + activeVersion);
+        }
+        return new EnvMasterKeyProvider(activeVersion, keysByVersion, true);
     }
 
     public boolean hasKey(int version) {
@@ -116,8 +144,11 @@ public final class EnvMasterKeyProvider implements MasterKeyProvider, AutoClosea
     }
 
     private byte[] loadKey(int version) throws IOException {
+        if (version <= 0) {
+            throw new IllegalArgumentException("Invalid master-key version: must be positive");
+        }
         byte[] key = keys.get(version);
-        if (key == null) {
+        if (key == null && allowEnvLookup) {
             String envName = ENV_VAR_PREFIX + version;
             String raw = System.getenv(envName);
             if (raw != null && !raw.isBlank()) {

@@ -2,16 +2,20 @@ package com.harsh.hospitalmanagement.repository;
 
 import com.harsh.hospitalmanagement.config.safety.PostgresTestTarget;
 import com.harsh.hospitalmanagement.config.safety.RequiresDisposablePostgres;
+import com.harsh.hospitalmanagement.dto.DoctorDirectoryResponse;
 import com.harsh.hospitalmanagement.entity.Doctor;
+import com.harsh.hospitalmanagement.entity.DoctorApplication;
 import com.harsh.hospitalmanagement.entity.DoctorVerificationDocument;
 import com.harsh.hospitalmanagement.entity.DoctorVerificationDocumentEvent;
 import com.harsh.hospitalmanagement.entity.Specialization;
 import com.harsh.hospitalmanagement.entity.User;
+import com.harsh.hospitalmanagement.enums.ApplicationStatus;
 import com.harsh.hospitalmanagement.enums.DocumentEventOutcome;
 import com.harsh.hospitalmanagement.enums.DocumentEventType;
 import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.VerificationActorRole;
 import com.harsh.hospitalmanagement.enums.VerificationDocumentKind;
+import com.harsh.hospitalmanagement.enums.VerificationStatus;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -19,6 +23,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.context.annotation.Import;
 import org.springframework.test.annotation.DirtiesContext;
@@ -50,6 +55,7 @@ class DoctorVerificationCatalogPostgresTest {
     @Autowired private DoctorVerificationDocumentRepository documents;
     @Autowired private DoctorVerificationDocumentEventRepository events;
     @Autowired private DoctorRepository doctors;
+    @Autowired private DoctorApplicationRepository applications;
     @Autowired private UserRepository users;
     @Autowired private SpecializationRepository specializations;
     @Autowired private JdbcTemplate jdbc;
@@ -89,6 +95,7 @@ class DoctorVerificationCatalogPostgresTest {
                     doctor1.getId(), doctor2.getId());
             jdbc.update("DELETE FROM doctor_verification_documents WHERE doctor_id IN (?, ?)",
                     doctor1.getId(), doctor2.getId());
+            jdbc.update("DELETE FROM doctor_applications WHERE user_id IN (?, ?)", doctorUser1.getId(), doctorUser2.getId());
             jdbc.update("DELETE FROM doctors WHERE id IN (?, ?)", doctor1.getId(), doctor2.getId());
         }
         if (doctorUser1 != null && doctorUser2 != null && adminUser != null) {
@@ -98,6 +105,44 @@ class DoctorVerificationCatalogPostgresTest {
         if (spec != null) {
             jdbc.update("DELETE FROM specializations WHERE id = ?", spec.getId());
         }
+    }
+
+    @Test
+    void postgresDirectoryProjectionRequiresVerificationAndApplicationApproval() {
+        doctor1.setVerificationStatus(VerificationStatus.VERIFIED);
+        doctor2.setVerificationStatus(VerificationStatus.VERIFIED);
+        doctors.saveAndFlush(doctor1);
+        doctors.saveAndFlush(doctor2);
+
+        var application = new DoctorApplication();
+        application.setUser(doctorUser2);
+        application.setSpecialization(spec);
+        application.setFirstName("Pending");
+        application.setLastName("Doctor");
+        application.setQualification("MD");
+        application.setExperience(4);
+        application.setStatus(ApplicationStatus.PENDING);
+        applications.saveAndFlush(application);
+
+        assertThat(doctors.findDirectoryDoctors(PageRequest.of(0, 50)))
+                .extracting(DoctorDirectoryResponse::id)
+                .contains(doctor1.getId()).doesNotContain(doctor2.getId());
+        assertThat(doctors.findDirectoryDoctorById(doctor2.getId())).isEmpty();
+        assertThat(doctors.findAdminDoctorById(doctor2.getId(), adminUser.getId())).isPresent();
+        assertThat(doctors.findAdminDoctorById(doctor2.getId(), doctorUser1.getId())).isEmpty();
+
+        application.setStatus(ApplicationStatus.REJECTED);
+        applications.saveAndFlush(application);
+        assertThat(doctors.findDirectoryDoctorById(doctor2.getId())).isEmpty();
+
+        application.setStatus(ApplicationStatus.APPROVED);
+        applications.saveAndFlush(application);
+        assertThat(doctors.findDirectoryDoctorById(doctor2.getId()))
+                .hasValueSatisfying(profile -> assertThat(profile.specialization().id()).isEqualTo(spec.getId()));
+
+        doctor2.setVerificationStatus(VerificationStatus.UNVERIFIED);
+        doctors.saveAndFlush(doctor2);
+        assertThat(doctors.findDirectoryDoctorById(doctor2.getId())).isEmpty();
     }
 
     @Test
