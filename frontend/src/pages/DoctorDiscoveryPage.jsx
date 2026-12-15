@@ -64,8 +64,9 @@ export default function DoctorDiscoveryPage() {
   const [specError, setSpecError] = useState('');
 
   const [doctors, setDoctors] = useState([]);
-  const [doctorsLoading, setDoctorsLoading] = useState(true);
-  const [widerQuery, setWiderQuery] = useState(null);
+  const [pending, setDoctorsLoading] = useState(true);
+  const [resultKey, setResultKey] = useState(null);
+  const [districtQuery, setWiderQuery] = useState(null);
   const [doctorsError, setDoctorsError] = useState('');
   const [doctorSearchAttempt, setDoctorSearchAttempt] = useState(0);
   const [doctorsPage, setDoctorsPage] = useState(0);
@@ -94,6 +95,8 @@ export default function DoctorDiscoveryPage() {
 
   const filters = asFilterState(params);
   const searchKey = doctorQuery(filters);
+  const doctorsLoading = pending || resultKey !== searchKey;
+  const widerQuery = doctorsLoading ? null : districtQuery;
   const hasLocation = Boolean(filters.city.trim() || filters.locationId);
 
   useEffect(() => {
@@ -168,6 +171,7 @@ export default function DoctorDiscoveryPage() {
           setDoctorsError('');
         },
         onSuccess: ({ items: data, wider }) => {
+          setResultKey(searchKey);
           setWiderQuery(wider);
           setDoctors(data);
           setDoctorsPage(0);
@@ -177,6 +181,7 @@ export default function DoctorDiscoveryPage() {
         },
         onError: (err) => {
           if (err?.code === 'ERR_CANCELED') return;
+          setResultKey(searchKey);
           setDoctorsError('Doctor listings could not be loaded right now. Please try again later.');
           setDoctorsLoading(false);
         },
@@ -589,7 +594,7 @@ export default function DoctorDiscoveryPage() {
                 })}
               </div>
             )}
-            {hasMoreDoctors && !doctorsError && (
+            {!doctorsLoading && hasMoreDoctors && !doctorsError && (
               <div style={{ marginTop: '20px', display: 'flex', justifyContent: 'center' }}>
                 <button
                   type="button"
