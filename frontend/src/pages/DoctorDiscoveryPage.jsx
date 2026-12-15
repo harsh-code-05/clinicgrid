@@ -1,19 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import api from '../api/axios';
-import { isDate, requirePracticeDistrictDirectory, requireV2DiscoveryDoctors, requireV2SlotOffers } from '../api/responseValidation';
+import { isDate, requireV2DiscoveryDoctors, requireV2SlotOffers } from '../api/responseValidation';
 import { useAuth } from '../context/useAuth';
 import { RequestSequencer, executeSequencedRequest } from '../utils/requestSequencer';
 import { getSchedulingTodayIso } from '../utils/schedulingDate';
-import { LOCATION_FILTER_DEFAULTS, discoveryQuery, formatLocation, locationDraft, selectedLocationFilters } from '../utils/discoveryLocation';
+import { LOCATION_FILTER_DEFAULTS, discoveryQuery } from '../utils/discoveryLocation';
 import DiscoverySearchForm from '../components/DiscoverySearchForm';
-import LocationAutocomplete from '../components/LocationAutocomplete';
 import { PublicFooter, PublicHeader } from '../components/PublicLayout';
 import { SectionHeading } from './HomePage';
 import './PublicPages.css';
 
-const FILTER_DEFAULTS = { ...LOCATION_FILTER_DEFAULTS, specializationId: '', mode: '', date: '', fee: '', experience: '', clinic: '', gender: '' };
-const MODES = [['', 'Any consultation'], ['IN_CLINIC', 'In-clinic'], ['VIDEO', 'Video consultation']];
+const FILTER_DEFAULTS = { ...LOCATION_FILTER_DEFAULTS, specializationId: '', mode: '' };
 
 function asFilterState(params) {
   return { ...FILTER_DEFAULTS, ...Object.fromEntries([...params.entries()].filter(([key]) => key in FILTER_DEFAULTS)) };
@@ -53,8 +51,6 @@ export default function DoctorDiscoveryPage() {
 
   const [specializations, setSpecializations] = useState([]);
   const [specError, setSpecError] = useState('');
-  const [districtDirectory, setDistrictDirectory] = useState([]);
-  const [drawerOpen, setDrawerOpen] = useState(false);
 
   const [doctors, setDoctors] = useState([]);
   const [doctorsLoading, setDoctorsLoading] = useState(true);
@@ -118,21 +114,6 @@ export default function DoctorDiscoveryPage() {
       })
       .catch(() => {
         if (active) setSpecError('Specialties could not be loaded right now. Please try again later.');
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    api.get('/v2/discovery/districts')
-      .then((response) => {
-        const parsed = requirePracticeDistrictDirectory(response);
-        if (active) setDistrictDirectory(parsed);
-      })
-      .catch(() => {
-        if (active) setDistrictDirectory([]);
       });
     return () => {
       active = false;
@@ -278,39 +259,6 @@ export default function DoctorDiscoveryPage() {
     ? `${selectedSpecialty} doctors${locationLabel ? ` in ${locationLabel}` : ''}`
     : 'Find doctors and clinics';
 
-  const displayedDoctors = doctors.filter((doc) => {
-    if (filters.gender && filters.gender !== 'Any') {
-      if (!doc.gender || doc.gender.toUpperCase() !== filters.gender.toUpperCase()) {
-        return false;
-      }
-    }
-    if (filters.clinic && filters.clinic.trim()) {
-      const term = filters.clinic.trim().toLowerCase();
-      const hasClinic = Array.isArray(doc.clinics) && doc.clinics.some((c) =>
-        c.clinicName?.toLowerCase().includes(term)
-        || c.city?.toLowerCase().includes(term)
-        || c.locality?.toLowerCase().includes(term),
-      );
-      if (!hasClinic) return false;
-    }
-    if (filters.experience && filters.experience !== 'Any experience') {
-      const exp = doc.experience ?? 0;
-      if (filters.experience === '0–5 years' && exp > 5) return false;
-      if (filters.experience === '6–10 years' && (exp < 6 || exp > 10)) return false;
-      if (filters.experience === '10+ years' && exp < 10) return false;
-    }
-    if (filters.fee && filters.fee !== 'Any fee') {
-      const fees = [doc.startingInClinicFee, doc.videoConsultationFee].filter((f) => f != null && !Number.isNaN(Number(f)));
-      if (fees.length > 0) {
-        const minFee = Math.min(...fees.map(Number));
-        if (filters.fee === 'Under ₹500' && minFee > 500) return false;
-        if (filters.fee === '₹500–₹1,000' && (minFee < 500 || minFee > 1000)) return false;
-        if (filters.fee === '₹1,000+' && minFee < 1000) return false;
-      }
-    }
-    return true;
-  });
-
   return (
     <div className="hms-public">
       <PublicHeader />
@@ -326,24 +274,13 @@ export default function DoctorDiscoveryPage() {
           </div>
         </section>
 
-        <section className="hms-container discovery-layout">
-          <aside className="desktop-filters">
-            <FilterPanel
-              key={`${params.toString()}-${districtDirectory.length > 0}`}
-              filters={filters}
-              specializations={specializations}
-              districtDirectory={districtDirectory}
-              onApply={setParams}
-            />
-          </aside>
-
+        <section className="hms-container discovery-layout discovery-layout--full">
           <div className="discovery-results">
             <div className="discovery-results__top">
               <SectionHeading
-                title={displayedDoctors.length ? `${displayedDoctors.length} verified doctor${displayedDoctors.length === 1 ? '' : 's'} available` : 'Matching doctors'}
+                title={doctors.length ? `${doctors.length} verified doctor${doctors.length === 1 ? '' : 's'} available` : 'Matching doctors'}
                 description="Explore credentials, clinic locations, and available consultation modes."
               />
-              <button className="filter-toggle" type="button" onClick={() => setDrawerOpen(true)}>Filters</button>
             </div>
 
             {specError && <p className="page-error" role="alert">{specError}</p>}
@@ -365,24 +302,24 @@ export default function DoctorDiscoveryPage() {
               </div>
             )}
 
-            {!doctorsLoading && !doctorsError && displayedDoctors.length === 0 && (
+            {!doctorsLoading && !doctorsError && doctors.length === 0 && (
               <div className="discovery-empty">
                 <span className="discovery-empty__icon" aria-hidden="true">⌕</span>
                 <h3>{hasLocation ? 'No verified doctors found in this location.' : 'No doctors found'}</h3>
-                <p>We couldn't find any verified doctors matching your current filters. Try a different location or specialty.</p>
+                <p>We couldn't find any verified doctors matching your search. Try a different location or specialty.</p>
                 <button
                   className="hms-button hms-button--outline"
                   type="button"
                   onClick={() => setParams(discoveryQuery(FILTER_DEFAULTS))}
                 >
-                  Clear All Filters
+                  Clear search
                 </button>
               </div>
             )}
 
-            {!doctorsLoading && !doctorsError && displayedDoctors.length > 0 && (
+            {!doctorsLoading && !doctorsError && doctors.length > 0 && (
               <div className="doctor-cards-list">
-                {displayedDoctors.map((doctor) => {
+                {doctors.map((doctor) => {
                   const displayName = doctor.displayName || `Dr. ${doctor.firstName} ${doctor.lastName}`;
                   const modes = doctor.consultationModes || [];
                   const clinics = Array.isArray(doctor.clinics) ? doctor.clinics : [];
@@ -671,163 +608,8 @@ export default function DoctorDiscoveryPage() {
           </div>
         </section>
 
-        {drawerOpen && (
-          <div className="filter-drawer-backdrop" role="presentation">
-            <aside className="filter-drawer" role="dialog" aria-modal="true" aria-label="Discovery filters">
-              <div className="filter-drawer__head">
-                <strong>Filters</strong>
-                <button type="button" onClick={() => setDrawerOpen(false)} aria-label="Close filters">×</button>
-              </div>
-              <FilterPanel
-                key={`drawer-${params.toString()}-${districtDirectory.length > 0}`}
-                filters={filters}
-                specializations={specializations}
-                districtDirectory={districtDirectory}
-                onApply={(next) => { setParams(next); setDrawerOpen(false); }}
-              />
-            </aside>
-          </div>
-        )}
       </main>
       <PublicFooter />
     </div>
-  );
-}
-
-function FilterPanel({ filters, specializations, districtDirectory = [], onApply }) {
-  const [draft, setDraft] = useState(filters);
-  const [location, setLocation] = useState(() => locationDraft(filters));
-  const [invalidLocation, setInvalidLocation] = useState(false);
-  const [browseStateCode, setBrowseStateCode] = useState(() => {
-    if (filters.locationType === 'DISTRICT' && filters.locationState && districtDirectory.length > 0) {
-      const matchedState = districtDirectory.find((s) => s.name === filters.locationState);
-      return matchedState ? String(matchedState.code) : '';
-    }
-    return '';
-  });
-
-  const set = (key) => (event) => setDraft((current) => ({ ...current, [key]: event.target.value }));
-  const updateLocation = (next) => {
-    setLocation(next);
-    setInvalidLocation(false);
-    if (!next?.selection || next.selection.type !== 'DISTRICT') {
-      setBrowseStateCode('');
-    }
-  };
-
-  const selectedState = districtDirectory.find((s) => String(s.code) === String(browseStateCode)) || null;
-
-  const handleStateSelect = (event) => {
-    const code = event.target.value;
-    setBrowseStateCode(code);
-    const nextStateName = districtDirectory.find((s) => String(s.code) === String(code))?.name ?? '';
-    if (!code || (location?.selection?.type === 'DISTRICT' && location.selection.state !== nextStateName)) {
-      setInvalidLocation(false);
-      setLocation({ text: '', selection: null });
-    }
-  };
-
-  const handleDistrictSelect = (event) => {
-    const code = event.target.value;
-    if (!code || !selectedState) return;
-    const district = selectedState.districts?.find((d) => String(d.code) === String(code));
-    if (!district) return;
-    const suggestion = {
-      id: String(district.code),
-      type: 'DISTRICT',
-      name: district.name,
-      state: selectedState.name,
-      source: 'LGD',
-    };
-    setInvalidLocation(false);
-    setLocation({ text: formatLocation(suggestion), selection: suggestion });
-  };
-
-  const clear = () => {
-    setDraft(FILTER_DEFAULTS);
-    setBrowseStateCode('');
-    updateLocation(locationDraft(FILTER_DEFAULTS));
-  };
-
-  const submit = (event) => {
-    event.preventDefault();
-    const locationFilters = selectedLocationFilters(location);
-    if (!locationFilters) {
-      setInvalidLocation(true);
-      return;
-    }
-    onApply(discoveryQuery({ ...draft, ...locationFilters }));
-  };
-
-  return (
-    <form className="filter-panel" onSubmit={submit}>
-      <div className="filter-panel__title">
-        <h2>Filters</h2>
-        <button type="button" onClick={clear}>Clear all</button>
-      </div>
-      <LocationAutocomplete value={location} onChange={updateLocation} invalid={invalidLocation} />
-      {districtDirectory.length > 0 && (
-        <div className="filter-panel__group">
-          <span className="filter-panel__group-title">Browse by State &amp; District</span>
-          <label>
-            State / Union Territory
-            <select aria-label="Browse State" value={browseStateCode} onChange={handleStateSelect}>
-              <option value="">Any State</option>
-              {districtDirectory.map((st) => (
-                <option key={st.code} value={String(st.code)}>{st.name}</option>
-              ))}
-            </select>
-          </label>
-          <label>
-            LGD District
-            <select
-              aria-label="Browse LGD District"
-              value={location?.selection?.type === 'DISTRICT' ? String(location.selection.id) : ''}
-              onChange={handleDistrictSelect}
-              disabled={!selectedState}
-            >
-              <option value="">Select District</option>
-              {(selectedState?.districts || []).map((d) => (
-                <option key={d.code} value={String(d.code)}>{d.name}</option>
-              ))}
-            </select>
-          </label>
-        </div>
-      )}
-      <label>
-        Specialty
-        <select value={draft.specializationId} onChange={set('specializationId')}>
-          <option value="">Any specialty</option>
-          {specializations.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select>
-      </label>
-      <fieldset>
-        <legend>Consultation mode</legend>
-        {MODES.map(([value, label]) => (
-          <label className="radio-row" key={value}>
-            <input type="radio" name="mode" value={value} checked={draft.mode === value} onChange={set('mode')} />
-            {label}
-          </label>
-        ))}
-      </fieldset>
-      <FilterSelect label="Experience" value={draft.experience} onChange={set('experience')} options={['Any experience', '0–5 years', '6–10 years', '10+ years']} />
-      <FilterSelect label="Consultation fee" value={draft.fee} onChange={set('fee')} options={['Any fee', 'Under ₹500', '₹500–₹1,000', '₹1,000+']} />
-      <label>Clinic or hospital<input value={draft.clinic} onChange={set('clinic')} placeholder="Search practice name" /></label>
-      <FilterSelect label="Gender" value={draft.gender} onChange={set('gender')} options={['Any', 'Woman', 'Man', 'Prefer not to say']} />
-      <button className="hms-button" type="submit">Apply filters</button>
-    </form>
-  );
-}
-
-function FilterSelect({ label, value, onChange, options }) {
-  return (
-    <label>
-      {label}
-      <select value={value} onChange={onChange}>
-        {options.map((option) => (
-          <option key={option} value={option === options[0] ? '' : option}>{option}</option>
-        ))}
-      </select>
-    </label>
   );
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { requirePracticeDistrictDirectory } from '../api/responseValidation';
 import api from '../api/axios';
 import googleMapsAttribution from '../assets/discovery/google-maps-attribution.png';
 import { formatLocation } from '../utils/discoveryLocation';
@@ -33,6 +34,57 @@ function LocationPin() {
       <path d="M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 1 1 14 0Z" />
       <circle cx="12" cy="10" r="2.4" />
     </svg>
+  );
+}
+
+function DistrictFields({ selection, onSelect }) {
+  const [states, setStates] = useState(null);
+  const [stateName, setStateName] = useState(selection?.type === 'DISTRICT' ? selection.state : '');
+
+  useEffect(() => {
+    let active = true;
+    api.get('/v2/discovery/districts')
+      .then(requirePracticeDistrictDirectory)
+      .then((rows) => { if (active) setStates(rows); })
+      .catch(() => { if (active) setStates([]); });
+    return () => { active = false; };
+  }, []);
+
+  if (!states) return <p role="status">Loading districts…</p>;
+  if (!states.length) return <p role="status">District list unavailable. Try typing a location.</p>;
+  const state = states.find((item) => item.name === stateName);
+  const choose = (event) => {
+    const district = state?.districts.find((item) => String(item.code) === event.target.value);
+    if (district) onSelect({
+      id: String(district.code), type: 'DISTRICT', name: district.name, state: state.name, source: 'LGD',
+    });
+  };
+
+  return (
+    <>
+      <label>State / Union Territory
+        <select value={stateName} onChange={(event) => setStateName(event.target.value)}>
+          <option value="">Choose state</option>
+          {states.map((item) => <option key={item.code} value={item.name}>{item.name}</option>)}
+        </select>
+      </label>
+      <label>District
+        <select disabled={!state} value="" onChange={choose}>
+          <option value="">Choose district</option>
+          {state?.districts.map((item) => <option key={item.code} value={item.code}>{item.name}</option>)}
+        </select>
+      </label>
+    </>
+  );
+}
+
+function DistrictPicker(props) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <details className="district-picker" onToggle={(event) => setExpanded(event.currentTarget.open)}>
+      <summary>Browse by State &amp; District</summary>
+      {expanded && <DistrictFields {...props} />}
+    </details>
   );
 }
 
@@ -377,6 +429,7 @@ export default function LocationAutocomplete({ value, onChange, invalid }) {
                 </div>
               )}
             </div>
+            <DistrictPicker selection={value.selection} onSelect={commitLocation} />
             {progress && <div className="city-autocomplete__status" role="status">{progress}</div>}
             {error && <div className="city-autocomplete__status city-autocomplete__status--error" role="alert">{error}</div>}
             {googleStatus === 'UNAVAILABLE' && (
