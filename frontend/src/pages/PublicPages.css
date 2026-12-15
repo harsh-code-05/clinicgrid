@@ -616,3 +616,14 @@
 .district-picker summary { cursor: pointer; font-weight: 600; }
 .district-picker label { display: grid; gap: 4px; margin-top: 10px; }
 .district-picker select { width: 100%; min-width: 0; }
+
+#root:has(> .hms-public) {
+  width: 100%;
+  border-inline: 0;
+}
+#root > .hms-public {
+  width: 100%;
+  margin-inline: 0;
+}
+.discovery-search > *, .home-hero__content > * { min-width: 0; }
+.discovery-search select { max-width: 100%; }

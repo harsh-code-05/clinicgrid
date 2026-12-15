@@ -25,6 +25,17 @@ function doctorQuery(filters) {
   return discoveryQuery({ ...location, specializationId, mode }).toString();
 }
 
+// A city is more specific than its district. Only widen a confirmed empty city search.
+function districtFallback(query) {
+  if (query.locationType !== 'CITY' || query.locationName?.trim().toLowerCase() !== 'kanpur'
+      || query.locationState?.trim().toLowerCase() !== 'uttar pradesh') return null;
+  const { specializationId, mode } = query;
+  return Object.fromEntries(discoveryQuery({
+    locationId: '157', locationType: 'DISTRICT', locationName: 'Kanpur Nagar',
+    locationState: 'Uttar Pradesh', specializationId, mode,
+  }));
+}
+
 const getTodayIso = () => getSchedulingTodayIso();
 
 function formatSlotTime(timeStr) {
@@ -54,6 +65,7 @@ export default function DoctorDiscoveryPage() {
 
   const [doctors, setDoctors] = useState([]);
   const [doctorsLoading, setDoctorsLoading] = useState(true);
+  const [widerQuery, setWiderQuery] = useState(null);
   const [doctorsError, setDoctorsError] = useState('');
   const [doctorSearchAttempt, setDoctorSearchAttempt] = useState(0);
   const [doctorsPage, setDoctorsPage] = useState(0);
@@ -121,17 +133,33 @@ export default function DoctorDiscoveryPage() {
   }, []);
 
   useEffect(() => {
+    if (typeof window !== 'undefined') window.scrollTo?.({ top: 0, left: 0, behavior: 'instant' });
+    setExpandedDoctorId(null);
+    setWiderQuery(null);
+    setDoctors([]);
+    setHasMoreDoctors(false);
     discoveryEpochRef.current += 1;
     if (loadMoreAbortRef.current) {
       loadMoreAbortRef.current.abort();
       loadMoreAbortRef.current = null;
+    }
+    if (!searchKey) {
+      sequencer.cancelActive();
+      setDoctorsLoading(false);
+      setLoadingMoreDoctors(false);
+      setDoctorsError('');
+      return;
     }
     const queryParams = Object.fromEntries(new URLSearchParams(searchKey));
     executeSequencedRequest(
       sequencer,
       async (signal) => {
         const response = await api.get('/v2/discovery/doctors', { params: queryParams, signal });
-        return requireV2DiscoveryDoctors(response);
+        const items = requireV2DiscoveryDoctors(response);
+        const wider = !items.length && !signal?.aborted && districtFallback(queryParams);
+        if (!wider) return { items, wider: null };
+        const districtResponse = await api.get('/v2/discovery/doctors', { params: wider, signal });
+        return { items: requireV2DiscoveryDoctors(districtResponse), wider };
       },
       {
         onStart: () => {
@@ -139,7 +167,8 @@ export default function DoctorDiscoveryPage() {
           setLoadingMoreDoctors(false);
           setDoctorsError('');
         },
-        onSuccess: (data) => {
+        onSuccess: ({ items: data, wider }) => {
+          setWiderQuery(wider);
           setDoctors(data);
           setDoctorsPage(0);
           setHasMoreDoctors(data.length >= 50);
@@ -266,7 +295,7 @@ export default function DoctorDiscoveryPage() {
         <section className="discovery-hero">
           <div className="hms-container">
             <p className="breadcrumb">Home <span>/</span> Find doctors</p>
-            <h1>{heading}</h1>
+            <h1>{widerQuery ? `${selectedSpecialty || "Verified"} doctors in Kanpur Nagar district` : heading}</h1>
             <p className="discovery-hero__summary">
               Verified doctor listings, clinic practices, and appointment booking across India.
             </p>
@@ -276,14 +305,22 @@ export default function DoctorDiscoveryPage() {
 
         <section className="hms-container discovery-layout discovery-layout--full">
           <div className="discovery-results">
+            {!searchKey ? (
+              <SectionHeading title="Find a doctor" description="Choose a location, specialty or consultation mode to start your search." />
+            ) : (
+              <>
             <div className="discovery-results__top">
               <SectionHeading
-                title={doctors.length ? `${doctors.length} verified doctor${doctors.length === 1 ? '' : 's'} available` : 'Matching doctors'}
+                title={doctorsLoading ? 'Searching…' : doctors.length ? `${doctors.length} verified doctor${doctors.length === 1 ? '' : 's'} available` : 'Matching doctors'}
                 description="Explore credentials, clinic locations, and available consultation modes."
               />
             </div>
 
-            {specError && <p className="page-error" role="alert">{specError}</p>}
+            {widerQuery && !doctorsLoading && (
+              <p role="status">No exact city matches. {doctors.length
+                ? 'Showing matches across Kanpur Nagar district.'
+                : 'No matches in Kanpur Nagar district either.'}</p>
+            )}
 
             {doctorsLoading && (
               <div className="discovery-loading" role="status">
@@ -566,7 +603,7 @@ export default function DoctorDiscoveryPage() {
                     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
                     loadMoreAbortRef.current = controller;
                     const nextPage = doctorsPage + 1;
-                    const queryParams = Object.fromEntries(new URLSearchParams(searchKey));
+                    const queryParams = widerQuery ? { ...widerQuery } : Object.fromEntries(new URLSearchParams(searchKey));
                     setLoadingMoreDoctors(true);
                     try {
                       const response = await api.get('/v2/discovery/doctors', {
@@ -605,6 +642,9 @@ export default function DoctorDiscoveryPage() {
                 </button>
               </div>
             )}
+              </>
+            )}
+            {specError && <p className="page-error" role="alert">{specError}</p>}
           </div>
         </section>
 
