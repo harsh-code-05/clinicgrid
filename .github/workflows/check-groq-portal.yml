@@ -21,4 +21,4 @@ jobs:
           node-version: '22'
       - run: npm ci && npm run build && node --test tests/ai-assistant-ui.test.mjs
         working-directory: frontend
-      - run: mvn -B test
+      - run: mvn -B -ntp test
