@@ -80,6 +80,7 @@ class PortalAssistantTest {
         assertFalse(reply.contains("All locations"));
         assertFalse(reply.contains("Select a date"));
         portal.reply("cardiologist near me", null);
+        portal.reply("cardiologist doctor near me", null);
         verifyNoMoreInteractions(doctors);
         verifyNoInteractions(groq);
     }
