@@ -11,6 +11,9 @@ function timestamp(value) {
 const assistedPrefix = 'Groq • ClinicGrid\n';
 
 function renderSourceBadge(source, content) {
+  if (source === 'GROQ_LLM') {
+    return <span className="assistant-source-badge assistant-source-cloudflare">Groq AI</span>;
+  }
   if (source === 'FAQ_FALLBACK' && content?.startsWith(assistedPrefix)) {
     return <span className="assistant-source-badge assistant-source-cloudflare">Groq-assisted guide</span>;
   }
@@ -20,7 +23,7 @@ function renderSourceBadge(source, content) {
   if (source === 'EMERGENCY_ESCALATION') {
     return <span className="assistant-source-badge assistant-source-emergency" role="alert" title="Deterministic emergency escalation">Emergency Escalation</span>;
   }
-  return <span className="assistant-source-badge assistant-source-faq" title="Hospital FAQ Knowledge Base">FAQ Knowledge Base</span>;
+  return <span className="assistant-source-badge assistant-source-faq" title="Local portal guidance">ClinicGrid guide</span>;
 }
 
 export default function PatientAIAssistant() {
@@ -235,7 +238,7 @@ export default function PatientAIAssistant() {
       </aside>
       <div className="assistant-conversation">
         <header>
-          <div><h2>Patient AI Assistant</h2><p>Doctor search, appointments and portal help.</p></div>
+          <div><h2>Patient AI Assistant</h2><p>Ask in English, Hindi or Hinglish. Groq uses topic tags to write replies.</p></div>
           {selected !== null && <button type="button" disabled={busy} onClick={deleteConversation}>Delete chat</button>}
         </header>
         <div className="assistant-safety-banner" role="note">

@@ -37,12 +37,14 @@ class PortalAssistant {
             return guide(PortalPlan.render(List.of(PortalPlan.Step.STATUS), lang) + "\n\n" + appointments);
         String directory = directory(text, lang);
         if (directory != null) return guide(directory);
-        if (topics.isEmpty()) return guide(local);
-        if (topics.size() == 1) return guide(PortalPlan.render(topics, lang));
-        var selected = planner.plan(topics);
-        if (selected.isEmpty()) return guide(PortalPlan.render(topics, lang));
-        // All persisted prose comes from the local guide. No provider-written text is stored.
-        return guide("Groq • ClinicGrid\n" + PortalPlan.render(selected, lang));
+        var request = PortalRequest.from(text, topics, lang);
+        String reply = planner.respond(request);
+        if (reply != null && !reply.isBlank()) return guide(PortalRequest.PREFIX + reply);
+        if (request.kind() == PortalRequest.Kind.IDENTITY || request.kind() == PortalRequest.Kind.HELLO)
+            return guide(List.of("Hi! I'm ClinicGrid's AI assistant. I'm using the local guide right now. Need help finding a doctor or booking a visit?",
+                    "Namaste! Main ClinicGrid ka AI assistant hoon. Abhi local guide se help kar raha hoon. Doctor dhundhna hai ya appointment book karni hai?",
+                    "नमस्ते! मैं ClinicGrid का AI सहायक हूँ। अभी स्थानीय गाइड उपलब्ध है। डॉक्टर खोजने या अपॉइंटमेंट लेने में मदद चाहिए?").get(lang));
+        return guide(topics.isEmpty() ? local : PortalPlan.render(topics, lang));
     }
 
     private static AiResponse guide(String answer) {

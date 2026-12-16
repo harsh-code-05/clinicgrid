@@ -39,6 +39,13 @@ public final class AssistantDtos {
 
         static Message of(AiChatMessage message) {
             String src = message.getSource() != null ? message.getSource().name() : null;
+            // Decode only server-authored assistant messages, including idempotent replays.
+            if (message.getRole() == AiChatMessage.Role.ASSISTANT
+                    && message.getSource() == AiResponseSource.FAQ_FALLBACK
+                    && message.getContent().startsWith(PortalRequest.PREFIX)) {
+                return new Message(message.getId(), message.getRequestId(), message.getRole(),
+                        message.getContent().substring(PortalRequest.PREFIX.length()), "GROQ_LLM", message.getCreatedAt());
+            }
             return new Message(message.getId(), message.getRequestId(), message.getRole(), message.getContent(), src, message.getCreatedAt());
         }
     }

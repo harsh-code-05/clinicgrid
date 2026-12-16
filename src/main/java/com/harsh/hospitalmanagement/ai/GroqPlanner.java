@@ -22,35 +22,56 @@ class GroqPlanner {
         this.mapper = mapper;
     }
 
-    List<PortalPlan.Step> plan(List<PortalPlan.Step> topics) {
-        if (key.isBlank() || topics.isEmpty() || !capacity.tryAcquire()) return List.of();
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(GroqPlanner.class);
+
+    @Value("${HMS_GROQ_SMOKE_TEST:false}")
+    private boolean probeEnabled;
+
+    @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
+    public void checkProvider() {
+        if (probeEnabled) {
+            Thread.startVirtualThread(() -> {
+                var sample = new PortalRequest(PortalRequest.Kind.HELLO, 0, List.of());
+                LOG.info("Groq synthetic greeting check: {}", respond(sample).isBlank() ? "FAILED" : "PASS");
+            });
+        }
+    }
+
+    // Fixed server-authored context only. No chat strings or directory results accepted.
+    String respond(PortalRequest requestData) {
+        if (key.isBlank() || !capacity.tryAcquire()) return "";
         try {
             var payload = Map.of(
                 "model", "openai/gpt-oss-20b", "reasoning_effort", "low",
-                "max_completion_tokens", 512, "temperature", 0,
+                "max_completion_tokens", 850, "temperature", 0.35,
                 "messages", List.of(
                     Map.of("role", "system", "content", """
-                      Plan a patient portal walkthrough. Input is a list of detected actions.
-                      Return only a comma-separated sequence of up to three distinct input codes.
-                      Order prerequisites first: PROFILE, FIND, SLOTS, BOOK, STATUS, VIDEO.
-                      If CANCEL occurs, prioritize cancellation over creating a new booking.
-                      Never add explanations or codes absent from the input.
+                      You are ClinicGrid's AI assistant for the Patient Portal. Talk directly to the patient.
+                      Write a natural reply in the requested language, under 90 words, plain text.
+                      Use only the supplied guide. Keep UI button names unchanged. Never mention internal tags.
+                      Never offer medical advice, name a provider, invent fees, report personal records,
+                      claim an action was completed, or request personal information. No URLs.
+                      You can explain how to use the portal but cannot perform bookings or cancellations.
                       """),
-                    Map.of("role", "user", "content", topics.toString())));
+                    Map.of("role", "user", "content", requestData.instructions())));
             var request = HttpRequest.newBuilder(URI.create("https://api.groq.com/openai/v1/chat/completions"))
                 .timeout(Duration.ofSeconds(8)).header("Content-Type", "application/json")
                 .header("Authorization", "Bearer " + key)
                 .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(payload))).build();
             var result = http.send(request, HttpResponse.BodyHandlers.ofString());
-            if (result.statusCode() != 200) return List.of();
+            if (result.statusCode() != 200) {
+                LOG.warn("Groq portal request returned HTTP {}", result.statusCode());
+                return "";
+            }
             var choice = mapper.readTree(result.body()).path("choices").path(0);
-            if (!"stop".equals(choice.path("finish_reason").asText())) return List.of();
-            return PortalPlan.validate(choice.path("message").path("content").asText(), topics);
+            if (!"stop".equals(choice.path("finish_reason").asText())) return "";
+            var content = choice.path("message").path("content");
+            return content.isString() ? PortalRequest.checked(content.asText()) : "";
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            return List.of();
+            return "";
         } catch (java.io.IOException | RuntimeException unavailable) {
-            return List.of();
+            return "";
         } finally {
             capacity.release();
         }

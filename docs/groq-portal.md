@@ -1,11 +1,9 @@
-# ClinicGrid portal planner
+# ClinicGrid conversational portal assistant
 
-This optional mode uses Groq to order approved portal instructions for multi-topic questions. It does not generate unrestricted responses, offer clinical advice, or change appointments. Examples include “video appointment kaise book karu?” and “find a doctor and book a slot”.
+HMS_AI_PROVIDER=GROQ uses GROQ_API_KEY on the backend. FAQ remains the default. Set HMS_GROQ_SMOKE_TEST=true only for a deployment that should check a synthetic greeting at startup. Disable it after verification. Logs contain only status, never the key or body.
 
-Set HMS_AI_PROVIDER=GROQ and GROQ_API_KEY in the backend environment only. FAQ remains the default. Roll back by restoring HMS_AI_PROVIDER=FAQ and redeploying. No migration or client secret is needed.
+Greetings, identity, common patient portal tasks and clarifications go to Groq for natural-language replies. The model receives only server-authored instructions derived from a small topic vocabulary and language selection. It cannot see user messages, names, medical records or database results. Unrecognized questions get a clarification. This is not general-purpose medical chat.
 
-Only enum names like BOOK and VIDEO go to Groq. They can reveal a portal action. No chat content, identifier, specialty, appointment summary or history is in the request. Existing server-side chat storage still applies. Replies use locally maintained text. The persisted FAQ_FALLBACK source describes that local content. The Groq prefix identifies successful planning for the chat badge. Rate limits, invalid output, missing key or timeout use the local plan. Single-topic answers stay local. Other providers retain their existing data policies.
+Doctor search, opted-in recent appointment summaries, emergencies and medical refusals stay local. The assistant cannot perform bookings or cancellations. An unavailable provider falls back to local help.
 
-Directory lookup matches explicit specialty names and common -ologist aliases across all locations. It returns up to three directory entries, not time-slot availability. “And video” uses only the previous user turn in the same session. Opt-in summaries are recent records, not a guarantee of future appointments.
-
-Before enabling, run the Maven test suite and frontend tests against the target branch, then use a synthetic patient account. Check multi-topic badge, blank key fallback, session isolation, emergency routing, opted-in and opted-out summaries, and doctor search. Confirm the model is accessible on the intended free account. Do not log request bodies or keys. The production frontend has separate doctor discovery changes; preserve them when integrating this patch.
+The database has a constrained source column. Generated assistant messages are stored in the legacy FAQ_FALLBACK bucket with a reserved Groq AI prefix. The DTO decodes this into GROQ_LLM on send, replay and history. Earlier Groq-assisted guide messages retain their original badge. Use the DTO classification, not the raw legacy column, for reporting.
