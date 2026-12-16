@@ -1,8 +1,10 @@
 # ClinicGrid — Clinic Management Platform
 
-ClinicGrid brings doctor discovery, appointment scheduling, and clinician administration into one application. Patients can find clinicians and manage appointments, doctors can maintain their schedules and submit verification evidence, and administrators can review applications and credential submissions. The repository pairs a Java API with a team-contributed React frontend.
+[ClinicGrid](https://clinicgrid.tech) helps patients find verified doctors, book appointments, and join two-way WebRTC video consultations. A Groq-powered AI assistant helps patients search for doctors and navigate the portal. Doctors manage their schedules and submit credentials for administrators to review.
 
-This README describes the source on `main`.
+The backend uses Java and Spring Boot, with PostgreSQL for storage and React for the patient, doctor, and admin portals.
+
+The setup instructions describe `main`. The live features below link to the branches running in production.
 
 ## Contents
 
@@ -14,6 +16,7 @@ This README describes the source on `main`.
 - [Authentication and security](#authentication-and-security)
 - [Appointment booking workflow](#appointment-booking-workflow)
 - [Real-time video consultation](#real-time-video-consultation)
+- [Patient AI assistant](#patient-ai-assistant)
 - [Verification documents](#verification-documents)
 - [API reference](#api-reference)
 - [Local setup](#local-setup)
@@ -23,6 +26,13 @@ This README describes the source on `main`.
 - [Current limitations and future enhancements](#current-limitations-and-future-enhancements)
 
 ## Key features
+
+**Live on [clinicgrid.tech](https://clinicgrid.tech)**
+
+- **Video consultations** let patients and doctors talk face to face from a confirmed video appointment.
+- **Patient AI assistant** supports doctor search and portal guidance in English, Hindi, and Hinglish.
+
+**Features on `main`**
 
 | Workflow | Source-supported capabilities |
 | --- | --- |
@@ -131,7 +141,17 @@ The scheduling zone determines how local appointment times are compared with tim
 
 ## Real-time video consultation
 
-`VIDEO` is a supported consultation mode for fees, availability, discovery, and booking. Scheduling is the supported video workflow on `main`. The `release/phase-2c-deployment` branch contains a separate implementation with WebRTC peer connections, WebSocket signaling, and ICE server configuration. End-to-end live media readiness remains unverified.
+Patients and doctors can join a confirmed video appointment from their dashboards when the room opens. WebRTC carries two-way audio and video, while WebSocket signaling coordinates the connection. Participants can mute their microphones, switch off their cameras, and leave the call.
+
+The live implementation includes the [video room API](https://github.com/harsh-code-05/clinicgrid/blob/release/phase-2c-deployment/src/main/java/com/harsh/hospitalmanagement/service/VideoConsultationService.java) and [React WebRTC hook](https://github.com/harsh-code-05/clinicgrid/blob/codex/groq-portal-ui/frontend/src/hooks/useWebRTC.js). On `main`, video support covers scheduling and fees.
+
+## Patient AI assistant
+
+In the [patient portal](https://clinicgrid.tech/patient), patients can ask “Find a cardiologist in Kanpur” and follow up with “And video?” ClinicGrid searches its own doctor directory and can reuse the specialty and city for supported follow-ups in the same conversation.
+
+For portal guidance, the [Spring Boot assistant](https://github.com/harsh-code-05/clinicgrid/tree/release/phase-2c-deployment/src/main/java/com/harsh/hospitalmanagement/ai) sends Groq a selected task, language, and predefined instructions. Raw patient messages and chat history stay out of Groq requests. Local guides provide fallback answers. Patients confirm bookings themselves. The assistant does not diagnose or prescribe.
+
+The [live chat interface](https://github.com/harsh-code-05/clinicgrid/blob/codex/groq-portal-ui/frontend/src/components/PatientAIAssistant.jsx) uses the deployed backend. The version on `main` provides local FAQ responses and saved conversations.
 
 ## Verification documents
 
@@ -307,6 +327,6 @@ From `frontend/`, run `npm test` for the Node.js tests, `npm run lint` for linti
 ## Current limitations and future enhancements
 
 - Password-based patient registration and doctor applications are API workflows on `main`. Self-service registration and password recovery screens are future frontend work.
-- The patient assistant uses predefined FAQ matches and stored conversation history. Cloudflare Workers AI and location-based inference are outside this branch's implementation. See the [FAQ knowledge base notes](docs/patient-ai-assistant.md).
+- On `main`, the patient assistant uses predefined FAQ matches and stored conversation history. Cloudflare Workers AI and location-based inference are outside this branch's implementation. See the [FAQ knowledge base notes](docs/patient-ai-assistant.md).
 - Enabled document storage depends on Windows NTFS and DPAPI. A portable storage adapter and recovery strategy are future work for this branch.
 - The LGD directory reflects the bundled snapshot. Refresh the source dataset with the checked-in importer as described in the [LGD directory notes](docs/lgd-district-directory.md). Nearby lookup requires browser location permission and a configured Google provider.
