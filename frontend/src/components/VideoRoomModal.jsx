@@ -31,7 +31,7 @@ export function VideoRoomModal({ appointmentId, onClose }) {
       try {
         const res = await api.get(`/appointments/${appointmentId}/video-room`);
         if (!active) return;
-        if (res.data?.appointmentId && Number(res.data.appointmentId) !== Number(appointmentId)) {
+        if (!res.data?.appointmentId || String(res.data.appointmentId) !== String(appointmentId)) {
           setRoomState({ appointmentId, roomDetails: null, fetchError: null });
           return;
         }

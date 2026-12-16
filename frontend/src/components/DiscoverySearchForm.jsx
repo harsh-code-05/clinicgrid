@@ -63,7 +63,7 @@ export default function DiscoverySearchForm({ initialSearch = {}, specialization
       </label>
 
       <button className="hms-button" type="submit">
-        {compact ? 'Edit Search' : 'Search Doctors'}
+        Search Doctors
       </button>
     </form>
   );
