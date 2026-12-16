@@ -10,21 +10,11 @@ function timestamp(value) {
 
 const assistedPrefix = 'Groq • ClinicGrid\n';
 
-function renderSourceBadge(source, content) {
-  if (source === 'DOCTOR_DIRECTORY') return <span className="assistant-source-badge assistant-source-faq">Doctor directory</span>;
-  if (source === 'GROQ_LLM') {
-    return <span className="assistant-source-badge assistant-source-cloudflare">Groq AI</span>;
-  }
-  if (source === 'FAQ_FALLBACK' && content?.startsWith(assistedPrefix)) {
-    return <span className="assistant-source-badge assistant-source-cloudflare">Groq-assisted guide</span>;
-  }
-  if (source === 'CLOUDFLARE_LLM') {
-    return <span className="assistant-source-badge assistant-source-cloudflare" title="Powered by Cloudflare Workers AI GLM-4.7-Flash">Cloudflare AI (GLM-4.7-Flash)</span>;
-  }
+function renderSourceBadge(source) {
   if (source === 'EMERGENCY_ESCALATION') {
     return <span className="assistant-source-badge assistant-source-emergency" role="alert" title="Deterministic emergency escalation">Emergency Escalation</span>;
   }
-  return <span className="assistant-source-badge assistant-source-faq" title="Local portal guidance">ClinicGrid guide</span>;
+  return null;
 }
 
 export default function PatientAIAssistant() {
@@ -256,7 +246,7 @@ export default function PatientAIAssistant() {
             <article key={message.id} className={`assistant-message assistant-message-${message.role.toLowerCase()}`}>
               <div>
                 <strong>{message.role === 'USER' ? 'You' : 'Assistant'}</strong>
-                {message.role === 'ASSISTANT' && renderSourceBadge(message.source, message.content)}
+                {message.role === 'ASSISTANT' && renderSourceBadge(message.source)}
               </div>
               <p style={{ whiteSpace: 'pre-line' }}>{message.role === 'ASSISTANT' && message.source === 'FAQ_FALLBACK' && message.content?.startsWith(assistedPrefix) ? message.content.slice(assistedPrefix.length) : message.content}</p>
               <time dateTime={message.createdAt}>{timestamp(message.createdAt)}</time>
