@@ -17,8 +17,8 @@ RUN mvn dependency:go-offline -B || true
 COPY src/ ./src/
 COPY database/ ./database/
 
-# Build production JAR (skipping test suite inside container build)
-RUN mvn clean package -DskipTests -B
+# Gate the packaged backend on offline assistant tests. No live provider or database required.
+RUN mvn clean package -B -ntp -Dtest=PortalPlanTest,PortalAssistantTest,PatientAiEngineTest,FaqChatbotTest,PatientAssistantServiceTest
 
 # Extract Spring Boot layers using the built-in tools mode (including launcher classes)
 RUN java -Djarmode=tools -jar target/hospital-management-system-0.0.1-SNAPSHOT.jar extract --launcher --layers --destination /workspace/extracted
