@@ -1,5 +1,8 @@
 package com.harsh.hospitalmanagement.ai;
 
+import com.harsh.hospitalmanagement.entity.Specialization;
+import com.harsh.hospitalmanagement.repository.SpecializationRepository;
+import com.harsh.hospitalmanagement.service.DoctorDiscoveryService;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import static com.harsh.hospitalmanagement.ai.PortalPlan.Step.*;
@@ -9,6 +12,29 @@ import static org.mockito.Mockito.*;
 class PortalAssistantTest {
     private final GroqPlanner groq = mock(GroqPlanner.class);
     private final PortalAssistant assistant = new PortalAssistant(groq, null, null, new FaqChatbot());
+
+    @Test void explicitGreetingUsesHello() {
+        assistant.reply("greet me", null);
+        verify(groq).respond(new PortalRequest(PortalRequest.Kind.HELLO, 0, List.of()));
+    }
+
+    @Test void citySearchDoesNotBroadenOrSuggestSlotsForMissingDoctors() {
+        var specialties = mock(SpecializationRepository.class);
+        var doctors = mock(DoctorDiscoveryService.class);
+        var cardiology = mock(Specialization.class);
+        when(cardiology.getId()).thenReturn(1L);
+        when(cardiology.getName()).thenReturn("Cardiology");
+        when(specialties.findAllByOrderByNameAsc()).thenReturn(List.of(cardiology));
+        var portal = new PortalAssistant(groq, specialties, doctors, new FaqChatbot());
+        var reply = portal.reply("show me the best cardiologist doctor in mumbai", null).content();
+        verify(doctors).discoverDoctors(1L, "mumbai", null);
+        assertTrue(reply.contains("Mumbai"));
+        assertFalse(reply.contains("All locations"));
+        assertFalse(reply.contains("Select a date"));
+        portal.reply("cardiologist near me", null);
+        verifyNoMoreInteractions(doctors);
+        verifyNoInteractions(groq);
+    }
 
     @Test void multiStepRoutingPassesOnlyCodes() {
         var request = new PortalRequest(PortalRequest.Kind.GUIDE, 1, List.of(BOOK, VIDEO));
