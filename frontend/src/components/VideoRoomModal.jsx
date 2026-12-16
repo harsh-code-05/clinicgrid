@@ -4,6 +4,10 @@ import { useWebRTC } from '../hooks/useWebRTC';
 import './VideoRoomModal.css';
 
 export function VideoRoomModal({ appointmentId, onClose }) {
+  return <VideoRoomSession key={appointmentId} appointmentId={appointmentId} onClose={onClose} />;
+}
+
+function VideoRoomSession({ appointmentId, onClose }) {
   const [roomDetails, setRoomDetails] = useState(null);
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState(null);
@@ -13,15 +17,13 @@ export function VideoRoomModal({ appointmentId, onClose }) {
 
   useEffect(() => {
     let active = true;
-    setRoomDetails(null);
-    setFetchError(null);
 
     async function loadRoom() {
       try {
-        setLoading(true);
         const res = await api.get(`/appointments/${appointmentId}/video-room`);
         if (active) {
-          if (res.data?.appointmentId && Number(res.data.appointmentId) !== Number(appointmentId)) {
+          if (!res.data?.appointmentId || String(res.data.appointmentId) !== String(appointmentId)) {
+            setFetchError('Room details did not match this appointment. Please reopen the room.');
             return;
           }
           setRoomDetails(res.data);
@@ -40,8 +42,6 @@ export function VideoRoomModal({ appointmentId, onClose }) {
     loadRoom();
     return () => {
       active = false;
-      setRoomDetails(null);
-      setFetchError(null);
     };
   }, [appointmentId]);
 
