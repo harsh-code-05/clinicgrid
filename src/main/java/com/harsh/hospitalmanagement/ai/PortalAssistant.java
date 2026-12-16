@@ -76,7 +76,7 @@ class PortalAssistant {
         // Keep consultation mode outside the city capture, including in short replies.
         if (q.endsWith(" video") && q.contains(" in "))
             q = "video " + q.substring(0, q.length() - 6);
-        q = q.replaceFirst("(?U)^([a-z]+ologists?)(?: doctor)? ([\\p{L}\\p{M}]+(?: [\\p{L}\\p{M}]+){0,2}) (?:mein|me|में)(?: dikhao| chahiye| doctor)?$", "$1 in $2");
+        q = q.replaceFirst("(?U)^([a-z]+ologists?)(?: doctor)? (?!near |in |from )([\\p{L}\\p{M}]+(?: [\\p{L}\\p{M}]+){0,2}) (?:mein|me|में)(?: dikhao| chahiye| doctor)?$", "$1 in $2");
         var m = LEADING_CITY.matcher(q);
         if (m.matches() && !CITY.matcher(q).find()
                 && !m.group(1).matches(".*\\b(show|me|find|search|doctor|want|need|a|the|an|top|best|good|any|video|please|near|available|local|consult|see|book|my|is|for|looking|chahiye|mujhe)\\b.*"))
