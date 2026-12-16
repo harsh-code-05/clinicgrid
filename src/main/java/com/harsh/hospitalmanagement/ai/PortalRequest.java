@@ -18,7 +18,7 @@ record PortalRequest(Kind kind, int language, List<PortalPlan.Step> topics) {
         else if (text.matches("(?s).*(login|log in|sign in|password|लॉगिन).*")) kind = Kind.LOGIN;
         else if (text.matches("(?s).*(bill|invoice|बिल).*")) kind = Kind.BILLING;
         else if (text.matches("(?s).*(thank you|thanks|shukriya|धन्यवाद).*")) kind = Kind.THANKS;
-        else if (text.matches("(?Us)^(hi|hey|hello|greet me|say hello|namaste|नमस्ते|हाय)\\b.*")) kind = Kind.HELLO;
+        else if (text.matches("(?Us)^(hi|hey|hello|hlo|helo|greet me|say hello|namaste|नमस्ते|हाय)\\b.*")) kind = Kind.HELLO;
         else kind = Kind.CLARIFY;
         return new PortalRequest(kind, language, topics);
     }

@@ -73,6 +73,10 @@ class PortalAssistant {
                 .replaceAll("(?U)\\b(?:heart specialist|heart doctor|कार्डियोलॉजिस्ट|हृदय रोग विशेषज्ञ)\\b", "cardiologist")
                 .replaceAll("(?U)\\b(?:skin specialist|skin doctor|त्वचा विशेषज्ञ)\\b", "dermatologist")
                 .replaceAll("(?U)\\b(?:डॉक्टर|चाहिए|दिखाओ)\\b", "doctor");
+        // Keep consultation mode outside the city capture, including in short replies.
+        if (q.endsWith(" video") && q.contains(" in "))
+            q = "video " + q.substring(0, q.length() - 6);
+        q = q.replaceFirst("(?U)^([a-z]+ologists?)(?: doctor)? ([\\p{L}\\p{M}]+(?: [\\p{L}\\p{M}]+){0,2}) (?:mein|me|में)(?: dikhao| chahiye| doctor)?$", "$1 in $2");
         var m = LEADING_CITY.matcher(q);
         if (m.matches() && !CITY.matcher(q).find()
                 && !m.group(1).matches(".*\\b(show|me|find|search|doctor|want|need|a|the|an|top|best|good|any|video|please|near|available|local|consult|see|book|my|is|for|looking|chahiye|mujhe)\\b.*"))
@@ -104,15 +108,20 @@ class PortalAssistant {
         String base = normalize(newestFirst.get(i));
         for (int j = i - 1; j >= -1; j--) {
             String q = clean(j < 0 ? input : newestFirst.get(j));
-            if (q.contains("video") || q.contains("वीडियो")) base = "video " + base;
-            else if (q.contains("book")) base = "book appointment" + (base.contains("video") ? " video" : "");
-            else if (q.contains("join")) base = "join video appointment";
-            else if (q.contains("cancel")) base = "cancel appointment";
+            if (q.matches("and video|video mein|वीडियो में|video me|video bhi|what about video"))
+                base = base.startsWith("video ") ? base : "video " + base;
+            else if (q.matches("how do i book it|book it|how to book it|kaise book karu")) base = "book appointment" + (base.contains("video") ? " video" : "");
+            else if (q.equals("how do i join it")) base = "join video appointment";
+            else if (q.equals("how do i cancel it")) base = "cancel appointment";
             else if (!q.equals("explain again") && !q.equals("phir se batao")) {
                 var city = SHORT_CITY.matcher(LgdDistrictDirectory.locationAliases(q).size() > 1 ? "in " + q : q);
                 if (!city.matches() || !base.matches("(?Us).*\\b(doctors?|[a-z]+ologists?|specialist)\\b.*")) return input;
-                base = CITY.matcher(base).replaceFirst("").strip() + " in "
-                        + (city.group(1) == null ? city.group(2) : city.group(1));
+                String place = city.group(1) == null ? city.group(2) : city.group(1);
+                if (place.endsWith(" video")) {
+                    place = place.substring(0, place.length() - 6);
+                    if (!base.startsWith("video ")) base = "video " + base;
+                }
+                base = CITY.matcher(base).replaceFirst("").strip() + " in " + place;
             }
         }
         return base;
