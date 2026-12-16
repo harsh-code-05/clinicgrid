@@ -79,7 +79,7 @@ const SAMPLE_DOCTOR = {
 
 async function setup({
   user = null,
-  searchParams = new URLSearchParams(),
+  searchParams = new URLSearchParams('specializationId=1'),
   apiHandlers = {},
 } = {}) {
   const hooks = [];
@@ -179,7 +179,7 @@ async function setup({
     URLSearchParams,
     PublicHeader: () => ({ type: 'header', props: { className: 'public-header' } }),
     PublicFooter: () => ({ type: 'footer', props: { className: 'public-footer' } }),
-    DiscoverySearchForm: (props) => ({ type: 'form', props: { className: 'discovery-search' } }),
+    DiscoverySearchForm: (props) => ({ type: 'form', props: { ...props, className: 'discovery-search' } }),
     LocationAutocomplete: (props) => ({ type: 'input', props }),
     SectionHeading: (props) => ({ type: 'div', props: { className: 'section-heading' }, children: [props.title] }),
   });
@@ -292,7 +292,7 @@ test('empty doctor response renders friendly empty state with clear filters butt
 
   const clearBtn = nodes(emptyNode).find((n) => n.type === 'button');
   assert.ok(clearBtn, 'Clear filters button should be present');
-  assert.match(text(clearBtn), /Clear All Filters/);
+  assert.match(text(clearBtn), /Clear search/);
 });
 
 test('successful doctor response renders doctor card with verified badge, modes, clinics, fees', async () => {
@@ -546,17 +546,11 @@ test('multi-clinic fees, video-only doctors, state/district browse, HTML rejecti
   assert.match(fullText, /Camp Heart Care.*₹950/);
   assert.match(fullText, /Video-only consultations available/);
 
-  // State/District filter selector populates and updates search params to canonical DISTRICT
-  const stateSelect = nodes(tree).find((n) => n.props?.['aria-label'] === 'Browse State');
-  assert.ok(stateSelect);
-  stateSelect.props.onChange({ target: { value: '27' } });
-  tree = await render();
-  const districtSelect = nodes(tree).find((n) => n.props?.['aria-label'] === 'Browse LGD District');
-  districtSelect.props.onChange({ target: { value: '490' } });
-  tree = await render();
-  nodes(tree).find((n) => n.props?.className === 'filter-panel').props.onSubmit({ preventDefault() {} });
+  submitDistrict(tree);
   assert.equal(getParams().get('locationType'), 'DISTRICT');
   assert.equal(getParams().get('locationId'), '490');
+  await render();
+  tree = await render();
 
   // Expand details drawer, pick clinic 302 and slot 502, and verify booking handoff params
   const detailsBtn = nodes(tree).find((n) => n.type === 'button' && text(n).trim() === 'Select Clinic & Slots');
@@ -697,42 +691,26 @@ test('clearing public preview date before and after resolution cancels request a
   assert.doesNotMatch(navigations[0], /date=/);
 });
 
-test('switching browse state clears previously selected district before submitting discovery search', async () => {
-  const { render, getParams } = await setup({
-    apiHandlers: {
-      get: async (url) => {
-        if (url === '/specializations') return { data: [] };
-        if (url === '/v2/discovery/districts') {
-          return {
-            data: [
-              { code: 27, name: 'Maharashtra', districts: [{ code: 490, name: 'Pune' }] },
-              { code: 29, name: 'Karnataka', districts: [{ code: 525, name: 'Bengaluru Urban' }] },
-            ],
-          };
-        }
-        return { data: [] };
-      },
-    },
+function submitDistrict(tree) {
+  nodes(tree).find(n => n.props?.className === 'discovery-search').props.onSubmit({
+    ...LOCATION_FILTER_DEFAULTS, locationId: '490', locationName: 'Pune',
+    locationState: 'Maharashtra', locationType: 'DISTRICT',
   });
+}
 
-  await render();
+test('empty discovery does not fetch or show doctors and clearing location removes the prior district', async () => {
+  const { render, getParams, apiCalls } = await setup({ searchParams: new URLSearchParams() });
   let tree = await render();
-
-  nodes(tree).find((n) => n.props?.['aria-label'] === 'Browse State').props.onChange({ target: { value: '27' } });
+  assert.equal(apiCalls.some(c => c.url === '/v2/discovery/doctors'), false);
+  assert.equal(nodes(tree).some(n => n.props?.className === 'doctor-card'), false);
+  submitDistrict(tree);
+  await render();
   tree = await render();
-  nodes(tree).find((n) => n.props?.['aria-label'] === 'Browse LGD District').props.onChange({ target: { value: '490' } });
-  tree = await render();
-  nodes(tree).find((n) => n.props?.className === 'filter-panel').props.onSubmit({ preventDefault() {} });
-  assert.equal(getParams().get('locationType'), 'DISTRICT');
   assert.equal(getParams().get('locationId'), '490');
-
-  // Switch state to 29: district selection must clear immediately and not submit previous state's 490
-  nodes(tree).find((n) => n.props?.['aria-label'] === 'Browse State').props.onChange({ target: { value: '29' } });
+  nodes(tree).find(n => n.props?.className === 'discovery-search').props.onSubmit(LOCATION_FILTER_DEFAULTS);
+  assert.equal(getParams().toString(), '');
   tree = await render();
-  assert.equal(nodes(tree).find((n) => n.props?.['aria-label'] === 'Browse LGD District').props.value, '');
-  nodes(tree).find((n) => n.props?.className === 'filter-panel').props.onSubmit({ preventDefault() {} });
-  assert.equal(getParams().get('locationType'), null);
-  assert.equal(getParams().get('locationId'), null);
+  assert.equal(nodes(tree).some(n => n.props?.className === 'doctor-card'), false);
 });
 
 test('discovery page offers Load more doctors when first page reaches 50 results and appends page 1', async () => {
@@ -814,11 +792,7 @@ test('discovery page discards stale Load more doctors response if filters change
   assert.ok(loadMoreBtn);
   const pendingLoadMore = loadMoreBtn.props.onClick();
 
-  nodes(tree).find((n) => n.props?.['aria-label'] === 'Browse State').props.onChange({ target: { value: '27' } });
-  tree = await render();
-  nodes(tree).find((n) => n.props?.['aria-label'] === 'Browse LGD District').props.onChange({ target: { value: '490' } });
-  tree = await render();
-  nodes(tree).find((n) => n.props?.className === 'filter-panel').props.onSubmit({ preventDefault() {} });
+  submitDistrict(tree);
   tree = await render();
   await flush(8);
   tree = await render();

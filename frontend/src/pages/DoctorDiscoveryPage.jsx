@@ -95,7 +95,7 @@ export default function DoctorDiscoveryPage() {
 
   const filters = asFilterState(params);
   const searchKey = doctorQuery(filters);
-  const doctorsLoading = pending || resultKey !== searchKey;
+  const doctorsLoading = !searchKey || pending || resultKey !== searchKey;
   const widerQuery = doctorsLoading ? null : districtQuery;
   const hasLocation = Boolean(filters.city.trim() || filters.locationId);
 
@@ -137,10 +137,6 @@ export default function DoctorDiscoveryPage() {
 
   useEffect(() => {
     if (typeof window !== 'undefined') window.scrollTo?.({ top: 0, left: 0, behavior: 'instant' });
-    setExpandedDoctorId(null);
-    setWiderQuery(null);
-    setDoctors([]);
-    setHasMoreDoctors(false);
     discoveryEpochRef.current += 1;
     if (loadMoreAbortRef.current) {
       loadMoreAbortRef.current.abort();
@@ -148,9 +144,7 @@ export default function DoctorDiscoveryPage() {
     }
     if (!searchKey) {
       sequencer.cancelActive();
-      setDoctorsLoading(false);
-      setLoadingMoreDoctors(false);
-      setDoctorsError('');
+      slotPreviewSeq.cancelActive();
       return;
     }
     const queryParams = Object.fromEntries(new URLSearchParams(searchKey));
@@ -166,6 +160,10 @@ export default function DoctorDiscoveryPage() {
       },
       {
         onStart: () => {
+          setExpandedDoctorId(null);
+          setWiderQuery(null);
+          setDoctors([]);
+          setHasMoreDoctors(false);
           setDoctorsLoading(true);
           setLoadingMoreDoctors(false);
           setDoctorsError('');
@@ -187,7 +185,7 @@ export default function DoctorDiscoveryPage() {
         },
       },
     );
-  }, [searchKey, doctorSearchAttempt, sequencer]);
+  }, [searchKey, doctorSearchAttempt, sequencer, slotPreviewSeq]);
 
   useEffect(() => {
     slotPreviewSeq.cancelActive();
