@@ -8,7 +8,12 @@ function timestamp(value) {
   return Number.isNaN(date.valueOf()) ? '' : date.toLocaleString();
 }
 
-function renderSourceBadge(source) {
+const assistedPrefix = 'Groq • ClinicGrid\n';
+
+function renderSourceBadge(source, content) {
+  if (source === 'FAQ_FALLBACK' && content?.startsWith(assistedPrefix)) {
+    return <span className="assistant-source-badge assistant-source-cloudflare">Groq-assisted guide</span>;
+  }
   if (source === 'CLOUDFLARE_LLM') {
     return <span className="assistant-source-badge assistant-source-cloudflare" title="Powered by Cloudflare Workers AI GLM-4.7-Flash">Cloudflare AI (GLM-4.7-Flash)</span>;
   }
@@ -230,26 +235,26 @@ export default function PatientAIAssistant() {
       </aside>
       <div className="assistant-conversation">
         <header>
-          <div><h2>Patient AI Assistant</h2><p>General health education and ClinicGrid portal navigation.</p></div>
+          <div><h2>Patient AI Assistant</h2><p>Doctor search, appointments and portal help.</p></div>
           {selected !== null && <button type="button" disabled={busy} onClick={deleteConversation}>Delete chat</button>}
         </header>
         <div className="assistant-safety-banner" role="note">
-          <strong>Medical Disclaimer:</strong> General health education &amp; portal navigation only. Not a medical diagnosis or prescription. In an emergency, immediately call local emergency services or visit the nearest ER.
+          <strong>Medical Disclaimer:</strong> Portal guidance only. Not a medical diagnosis or prescription. In an emergency, immediately call local emergency services or visit the nearest ER.
         </div>
         <div className="assistant-messages" aria-label="Messages" aria-busy={loadingMessages || busy}>
           {hasEarlier && <button type="button" disabled={loadingMessages || busy} onClick={loadEarlier}>Load earlier messages</button>}
           {loadingMessages && <p role="status">Loading messages…</p>}
           {!loadingMessages && !historyFailed && messages.length === 0 && <div className="assistant-empty">
             <h3>{selected === null ? 'Start a conversation' : 'How can I help?'}</h3>
-            <p>{selected === null ? 'Choose New chat to begin.' : 'Ask health education questions, how to book or cancel an appointment, find doctors, or use the Patient Portal.'}</p>
+            <p>{selected === null ? 'Choose New chat to begin.' : 'Try “Find a cardiologist”, “Video appointment kaise book karu?” or “मेरी अपॉइंटमेंट कब है?”'}</p>
           </div>}
           {messages.map((message) => (
             <article key={message.id} className={`assistant-message assistant-message-${message.role.toLowerCase()}`}>
               <div>
                 <strong>{message.role === 'USER' ? 'You' : 'Assistant'}</strong>
-                {message.role === 'ASSISTANT' && renderSourceBadge(message.source)}
+                {message.role === 'ASSISTANT' && renderSourceBadge(message.source, message.content)}
               </div>
-              <p>{message.content}</p>
+              <p style={{ whiteSpace: 'pre-line' }}>{message.role === 'ASSISTANT' && message.source === 'FAQ_FALLBACK' && message.content?.startsWith(assistedPrefix) ? message.content.slice(assistedPrefix.length) : message.content}</p>
               <time dateTime={message.createdAt}>{timestamp(message.createdAt)}</time>
             </article>
           ))}
@@ -262,7 +267,7 @@ export default function PatientAIAssistant() {
         <form onSubmit={send} className="assistant-composer">
           <label htmlFor="assistant-message">Your message</label>
           <textarea id="assistant-message" value={draft} maxLength={2000}
-            disabled={busy || selected === null || loadingMessages || historyFailed} placeholder="Ask a health education or hospital question"
+            disabled={busy || selected === null || loadingMessages || historyFailed} placeholder="Ask about doctors or appointments"
             onChange={(event) => { setDraft(event.target.value); }}
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -279,7 +284,7 @@ export default function PatientAIAssistant() {
                   onChange={(e) => setIncludeAppointments(e.target.checked)}
                   disabled={busy || selected === null || loadingMessages}
                 />
-                <span>Include upcoming appointment summary (opt-in, no medical details)</span>
+                <span>Include appointment summary when requested</span>
               </label>
               <small>Up to 2,000 characters. Avoid personal details and medical records. Enter sends · Shift + Enter adds a line.</small>
             </div>

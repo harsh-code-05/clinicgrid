@@ -146,7 +146,7 @@ test('AI Assistant interface explains its medical scope, disclaimer, and opt-in 
   const view = await setup();
   await view.settle();
   assert.match(text(view.render()), /Medical Disclaimer/);
-  assert.match(text(view.render()), /General health education/);
+  assert.match(text(view.render()), /Portal guidance only/);
   assert.doesNotMatch(text(view.render()), /Hugging Face|apiToken|secret/);
   const checkboxes = nodes(view.render()).filter((node) => node.type === 'input' && node.props.type === 'checkbox');
   assert.equal(checkboxes.length, 1);

@@ -7,7 +7,7 @@ import org.springframework.stereotype.Component;
 
 /**
  * Composite AI Engine for the Patient Assistant.
- * Routes between Cloudflare Workers AI (GLM-4.7-Flash) and the deterministic FaqChatbot.
+ * Selects the configured portal planner, Cloudflare client or local FAQ.
  */
 @Component
 public class PatientAiEngine {
@@ -36,9 +36,22 @@ public class PatientAiEngine {
     private String providerSetting;
 
     public PatientAiEngine(CloudflareAiClient cloudflareClient, CloudflareAiProperties properties, FaqChatbot faqChatbot) {
-        this.cloudflareClient = cloudflareClient;
-        this.properties = properties;
-        this.faqChatbot = faqChatbot;
+        this(cloudflareClient, properties, faqChatbot, null);
+    }
+
+    private final PortalAssistant portalAssistant;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public PatientAiEngine(CloudflareAiClient client, CloudflareAiProperties config, FaqChatbot faq,
+                           PortalAssistant portalAssistant) {
+        this.cloudflareClient = client;
+        this.properties = config;
+        this.faqChatbot = faq;
+        this.portalAssistant = portalAssistant;
+    }
+
+    public boolean isGroqEnabled() {
+        return "GROQ".equalsIgnoreCase(providerSetting);
     }
 
     public boolean isCloudflareEnabled() {
@@ -47,6 +60,9 @@ public class PatientAiEngine {
     }
 
     public AiResponse generateResponse(String userPrompt, String optionalAppointmentContext) {
+        if (isGroqEnabled() && portalAssistant != null) {
+            return portalAssistant.reply(userPrompt, optionalAppointmentContext);
+        }
         if (isCloudflareEnabled()) {
             try {
                 String fullPrompt = userPrompt;

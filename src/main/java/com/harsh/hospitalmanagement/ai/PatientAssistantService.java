@@ -118,7 +118,14 @@ public class PatientAssistantService {
         }
 
         // 5. Remote AI inference (EXECUTED OUTSIDE DATABASE TRANSACTION AND ROW LOCK)
-        AiResponse aiResponse = aiEngine.generateResponse(content, appointmentContext);
+        String prompt = content;
+        if (aiEngine.isGroqEnabled() && content.matches("(?iu)(and video|video mein|वीडियो में|video me|video bhi)[ ?]*")) {
+            // Resolve one elliptical follow-up only inside this owned session.
+            var last = messages.findRecent(sessionId, Long.MAX_VALUE, PageRequest.of(0, 2));
+            prompt = last.stream().filter(m -> m.getRole() == AiChatMessage.Role.USER)
+                    .map(m -> m.getContent() + " " + content).findFirst().orElse(content);
+        }
+        AiResponse aiResponse = aiEngine.generateResponse(prompt, appointmentContext);
 
         // 6. Persist turn under PESSIMISTIC_WRITE lock
         return commitTurn(sessionId, patient.getId(), request.requestId(), content,
