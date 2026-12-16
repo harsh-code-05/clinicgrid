@@ -3,6 +3,7 @@ package com.harsh.hospitalmanagement.ai;
 import com.harsh.hospitalmanagement.repository.SpecializationRepository;
 import com.harsh.hospitalmanagement.service.DoctorDiscoveryService;
 import org.springframework.stereotype.Component;
+import com.harsh.hospitalmanagement.service.LgdDistrictDirectory;
 import java.util.*;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -90,7 +91,7 @@ class PortalAssistant {
 
     static boolean followUp(String input) {
         String q = clean(input);
-        return q.matches("and video|video mein|वीडियो में|video me|video bhi|what about video|how do i book it|book it|how to book it|kaise book karu|how do i join it|how do i cancel it|explain again|phir se batao")
+        return LgdDistrictDirectory.locationAliases(q).size() > 1 || q.matches("and video|video mein|वीडियो में|video me|video bhi|what about video|how do i book it|book it|how to book it|kaise book karu|how do i join it|how do i cancel it|explain again|phir se batao")
                 || (!q.equals("greet me") && !q.equals("near me") && !q.equals("help me")
                     && SHORT_CITY.matcher(q).matches());
     }
@@ -108,7 +109,7 @@ class PortalAssistant {
             else if (q.contains("join")) base = "join video appointment";
             else if (q.contains("cancel")) base = "cancel appointment";
             else if (!q.equals("explain again") && !q.equals("phir se batao")) {
-                var city = SHORT_CITY.matcher(q);
+                var city = SHORT_CITY.matcher(LgdDistrictDirectory.locationAliases(q).size() > 1 ? "in " + q : q);
                 if (!city.matches() || !base.matches("(?Us).*\\b(doctors?|[a-z]+ologists?|specialist)\\b.*")) return input;
                 base = CITY.matcher(base).replaceFirst("").strip() + " in "
                         + (city.group(1) == null ? city.group(2) : city.group(1));
@@ -138,10 +139,16 @@ class PortalAssistant {
                         || (city == null && text.matches("(?Us).*\\b(in|near|from|nearby|mein|में)\\b.*")))
                     return guideCity(lang);
                 String names = doctors.discoverDoctors(spec.getId(), city, mode).stream()
-                    .limit(3).map(d -> d.displayName()).collect(Collectors.joining(", "));
-                String scope = city == null ? List.of("All locations", "Sabhi locations", "सभी स्थान").get(lang)
-                    : Character.toUpperCase(city.charAt(0)) + city.substring(1);
-                String header = DIRECTORY + scope + " · " + spec.getName() + (mode == null ? "" : " · Video") + "\n";
+                    .limit(3).map(d -> {
+                        String places = d.clinics().stream()
+                            .filter(c -> c.city() != null && !c.city().isBlank())
+                            .map(c -> c.city().strip() + (c.state() == null || c.state().isBlank() ? "" : ", " + c.state().strip()))
+                            .distinct().collect(Collectors.joining(" / "));
+                        return d.displayName() + (places.isEmpty() ? "" : " — " + places);
+                    }).collect(Collectors.joining("\n"));
+                String scope = city == null ? ""
+                    : Character.toUpperCase(city.charAt(0)) + city.substring(1) + " · ";
+                String header = DIRECTORY + scope + spec.getName() + (mode == null ? "" : " · Video") + "\n";
                 if (names.isBlank()) return header + List.of(
                     "I couldn't find a matching doctor on ClinicGrid. Try another city or check the specialty in Book Appointment.",
                     "ClinicGrid par matching doctor nahi mila. Dusri city try karein ya Book Appointment mein specialty check karein.",

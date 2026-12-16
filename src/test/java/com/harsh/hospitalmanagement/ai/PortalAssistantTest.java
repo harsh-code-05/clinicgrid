@@ -3,6 +3,8 @@ package com.harsh.hospitalmanagement.ai;
 import com.harsh.hospitalmanagement.entity.Specialization;
 import com.harsh.hospitalmanagement.repository.SpecializationRepository;
 import com.harsh.hospitalmanagement.service.DoctorDiscoveryService;
+import com.harsh.hospitalmanagement.dto.DoctorDiscoveryResponse;
+import com.harsh.hospitalmanagement.service.LgdDistrictDirectory;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import static com.harsh.hospitalmanagement.ai.PortalPlan.Step.*;
@@ -12,6 +14,34 @@ import static org.mockito.Mockito.*;
 class PortalAssistantTest {
     private final GroqPlanner groq = mock(GroqPlanner.class);
     private final PortalAssistant assistant = new PortalAssistant(groq, null, null, new FaqChatbot());
+
+    @Test void cityAliasesAndClinicLabels() {
+        var aliases = LgdDistrictDirectory.locationAliases("Kanpur");
+        assertTrue(aliases.contains("kanpur nagar"));
+        assertEquals(aliases, LgdDistrictDirectory.locationAliases("Kanpur Nagar"));
+        assertFalse(aliases.contains("kanpur dehat"));
+        assertEquals("cardiologist in kanpur", PortalAssistant.resolve("Kanpur", List.of("cardiologist in Mumbai")));
+        var specialties = mock(SpecializationRepository.class);
+        var doctors = mock(DoctorDiscoveryService.class);
+        var spec = mock(Specialization.class);
+        when(spec.getName()).thenReturn("Cardiology");
+        when(spec.getId()).thenReturn(1L);
+        when(specialties.findAllByOrderByNameAsc()).thenReturn(List.of(spec));
+        var doc = mock(DoctorDiscoveryResponse.class);
+        var clinic = mock(DoctorDiscoveryResponse.ClinicLocationInfo.class);
+        when(doc.displayName()).thenReturn("Dr Test");
+        when(doc.clinics()).thenReturn(List.of(clinic));
+        when(clinic.city()).thenReturn("Kanpur Nagar");
+        when(clinic.state()).thenReturn("Uttar Pradesh");
+        when(doctors.discoverDoctors(1L, null, null)).thenReturn(List.of(doc));
+        when(doctors.discoverDoctors(1L, "kanpur", null)).thenReturn(List.of(doc));
+        var portal = new PortalAssistant(groq, specialties, doctors, new FaqChatbot());
+        for (String query : List.of("cardiologist", "cardiologist in Kanpur")) {
+            String reply = portal.reply(query, null).content();
+            assertTrue(reply.contains("Dr Test — Kanpur Nagar, Uttar Pradesh"));
+            assertFalse(reply.contains("All locations"));
+        }
+    }
 
     @Test void videoQueries() {
         assertEquals("cardiologist doctor in kanpur nagar", PortalAssistant.normalize("Kanpur Nagar Cardiologist doctor"));

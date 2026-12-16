@@ -63,6 +63,7 @@ public class LgdDistrictDirectory {
             Map.entry("mumbai", Set.of("bombay", "mumbai")),
             Map.entry("kolkata", Set.of("calcutta", "kolkata")),
             Map.entry("chennai", Set.of("madras", "chennai")),
+            Map.entry("kanpur", Set.of("kanpur", "kanpur nagar", "कानपुर", "कानपुर नगर")),
             Map.entry("prayagraj", Set.of("allahabad", "prayagraj")),
             Map.entry("varanasi", Set.of("banaras", "kashi", "varanasi")),
             Map.entry("visakhapatnam", Set.of("vizag", "visakhapatnam")),
