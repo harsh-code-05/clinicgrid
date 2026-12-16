@@ -554,7 +554,7 @@ function createHookHarness() {
 test('useWebRTC hook - Doctor re-entry: Patient resets peer connection on LEAVE and emits READY on Doctor re-entry JOIN', async () => {
   MockHookRTCPeerConnection.instances = [];
 
-  const roomDetails = { canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
+  const roomDetails = { appointmentId: 17, canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
   const patientHarness = createHookHarness();
   patientHarness.render({ appointmentId: 17, roomDetails });
 
@@ -607,7 +607,7 @@ test('useWebRTC hook - Doctor re-entry: Patient resets peer connection on LEAVE 
 test('useWebRTC hook - Abandoned offer: Doctor resets peer connection on LEAVE so subsequent Patient JOIN creates fresh offer', async () => {
   MockHookRTCPeerConnection.instances = [];
 
-  const roomDetails = { canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
+  const roomDetails = { appointmentId: 17, canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
   const docHarness = createHookHarness();
   docHarness.render({ appointmentId: 17, roomDetails });
 
@@ -657,7 +657,7 @@ test('useWebRTC hook - Abandoned offer: Doctor resets peer connection on LEAVE s
 test('useWebRTC hook - Simultaneous join deduplication: Doctor produces exactly one OFFER when JOIN and delayed READY arrive', async () => {
   MockHookRTCPeerConnection.instances = [];
 
-  const roomDetails = { canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
+  const roomDetails = { appointmentId: 17, canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
   const docHarness = createHookHarness();
   docHarness.render({ appointmentId: 17, roomDetails });
 
@@ -705,11 +705,11 @@ test('useWebRTC hook - Reconnect during pending SDP: Doctor resets interrupted o
   MockHookRTCPeerConnection.instances = [];
   MockHookRTCPeerConnection.createOfferHandler = null;
 
-  const docRoom = { canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
+  const docRoom = { appointmentId: 17, canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
   const docHarness = createHookHarness();
   docHarness.render({ appointmentId: 17, roomDetails: docRoom });
 
-  const patRoom = { canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
+  const patRoom = { appointmentId: 17, canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
   const patHarness = createHookHarness();
   patHarness.render({ appointmentId: 17, roomDetails: patRoom });
 
@@ -857,7 +857,7 @@ test('useWebRTC hook - Patient generation tracking rejects older offers and neve
   MockHookRTCPeerConnection.instances = [];
   MockHookRTCPeerConnection.createAnswerHandler = null;
 
-  const patRoom = { canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
+  const patRoom = { appointmentId: 17, canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
   const patHarness = createHookHarness();
   patHarness.render({ appointmentId: 17, roomDetails: patRoom });
 
@@ -906,7 +906,7 @@ test('useWebRTC hook - Patient generation tracking rejects older offers and neve
 test('useWebRTC hook - Peer media state reset: Camera-off state is reset on LEAVE and synchronized on re-entry', async () => {
   MockHookRTCPeerConnection.instances = [];
 
-  const roomDetails = { canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
+  const roomDetails = { appointmentId: 17, canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
   const docHarness = createHookHarness();
   docHarness.render({ appointmentId: 17, roomDetails });
 
@@ -958,7 +958,7 @@ test('useWebRTC hook - Deferred async SDP resolution, rejection recovery, and re
     });
   };
 
-  const roomDetails = { canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
+  const roomDetails = { appointmentId: 17, canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
   const docHarness = createHookHarness();
   docHarness.render({ appointmentId: 17, roomDetails });
 
@@ -1041,7 +1041,7 @@ test('useWebRTC hook - Deferred async SDP resolution, rejection recovery, and re
 test('useWebRTC hook - Doctor re-entry: Patient accepts fresh offer generation 1 from re-entered doctor session', async () => {
   MockHookRTCPeerConnection.instances = [];
 
-  const patRoom = { canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
+  const patRoom = { appointmentId: 17, canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
   const patHarness = createHookHarness();
   patHarness.render({ appointmentId: 17, roomDetails: patRoom });
 
@@ -1120,7 +1120,7 @@ test('useWebRTC hook - Obsolete offer cleanup guard does not clear newer in-flig
     return Promise.resolve({ type: 'offer', sdp: `mock-offer-sdp-${offerCount}` });
   };
 
-  const roomDetails = { canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
+  const roomDetails = { appointmentId: 17, canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
   const docHarness = createHookHarness();
   docHarness.render({ appointmentId: 17, roomDetails });
 
@@ -1191,7 +1191,7 @@ test('useWebRTC hook - Superseded OFFER ICE drain does not consume replacement g
     return Promise.resolve();
   };
 
-  const patRoom = { canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
+  const patRoom = { appointmentId: 17, canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
   const patHarness = createHookHarness();
   patHarness.render({ appointmentId: 17, roomDetails: patRoom });
 
@@ -1263,7 +1263,7 @@ test('useWebRTC hook - Superseded ANSWER ICE drain does not consume replacement 
     return Promise.resolve();
   };
 
-  const docRoom = { canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
+  const docRoom = { appointmentId: 17, canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
   const docHarness = createHookHarness();
   docHarness.render({ appointmentId: 17, roomDetails: docRoom });
 
@@ -1341,7 +1341,7 @@ test('useWebRTC hook - Obsolete direct ICE candidate rejection does not corrupt 
     return Promise.resolve();
   };
 
-  const patRoom = { canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
+  const patRoom = { appointmentId: 17, canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
   const patHarness = createHookHarness();
   patHarness.render({ appointmentId: 17, roomDetails: patRoom });
 
@@ -1393,7 +1393,7 @@ test('useWebRTC hook - Rejected ANSWER with stale generation does not corrupt re
     return Promise.resolve();
   };
 
-  const docRoom = { canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
+  const docRoom = { appointmentId: 17, canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
   const docHarness = createHookHarness();
   docHarness.render({ appointmentId: 17, roomDetails: docRoom });
 
@@ -1454,7 +1454,7 @@ test('useWebRTC hook - Rejected ANSWER with zero generation does not corrupt rem
     return Promise.resolve();
   };
 
-  const docRoom = { canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
+  const docRoom = { appointmentId: 17, canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
   const docHarness = createHookHarness();
   docHarness.render({ appointmentId: 17, roomDetails: docRoom });
 
@@ -1515,7 +1515,7 @@ test('useWebRTC hook - Rejected ANSWER with omitted generation does not corrupt 
     return Promise.resolve();
   };
 
-  const docRoom = { canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
+  const docRoom = { appointmentId: 17, canJoin: true, userRole: 'DOCTOR', userName: 'Dr. House' };
   const docHarness = createHookHarness();
   docHarness.render({ appointmentId: 17, roomDetails: docRoom });
 
@@ -1569,7 +1569,7 @@ test('useWebRTC hook - Rejected ANSWER with omitted generation does not corrupt 
 
 test('useWebRTC hook - Stale delayed JOIN, LEAVE, and OFFER frames do not reset active session', async () => {
   MockHookRTCPeerConnection.instances = [];
-  const patRoom = { canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
+  const patRoom = { appointmentId: 17, canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
   const patHarness = createHookHarness();
   patHarness.render({ appointmentId: 17, roomDetails: patRoom });
 
@@ -1631,7 +1631,7 @@ test('useWebRTC hook - Delayed ICE candidate from older session with matching ge
     return Promise.resolve();
   };
 
-  const patRoom = { canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
+  const patRoom = { appointmentId: 17, canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
   const patHarness = createHookHarness();
   patHarness.render({ appointmentId: 17, roomDetails: patRoom });
 
@@ -1672,7 +1672,7 @@ test('useWebRTC hook - Delayed ICE candidate from older session with matching ge
 test('useWebRTC hook - Doctor verification revocation error immediately halts media and fails connection', async () => {
   MockHookRTCPeerConnection.instances = [];
 
-  const patRoom = { canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
+  const patRoom = { appointmentId: 17, canJoin: true, userRole: 'PATIENT', userName: 'Patient Alice' };
   const patHarness = createHookHarness();
   patHarness.render({ appointmentId: 17, roomDetails: patRoom });
 
@@ -1748,7 +1748,7 @@ test('useWebRTC hook - missing or non-boolean roomDetails derives locked without
   assert.equal(harness.activeSockets.length, 0);
 
   // Transition to joinable session and verify connection becomes active
-  harness.render({ appointmentId: 44, roomDetails: { canJoin: true, userRole: 'PATIENT', userName: 'Alice' } });
+  harness.render({ appointmentId: 44, roomDetails: { appointmentId: 44, canJoin: true, userRole: 'PATIENT', userName: 'Alice' } });
   await new Promise((r) => setTimeout(r, 50));
   const ws = harness.getLatestSocket();
   assert.ok(ws);
@@ -1758,7 +1758,7 @@ test('useWebRTC hook - missing or non-boolean roomDetails derives locked without
   pc.connectionState = 'connected';
   if (pc.onconnectionstatechange) pc.onconnectionstatechange();
 
-  const connectedRes = harness.render({ appointmentId: 44, roomDetails: { canJoin: true, userRole: 'PATIENT', userName: 'Alice' } });
+  const connectedRes = harness.render({ appointmentId: 44, roomDetails: { appointmentId: 44, canJoin: true, userRole: 'PATIENT', userName: 'Alice' } });
   assert.equal(connectedRes.connectionState, 'connected');
 
   // Transition back to null roomDetails -> immediately locked on render, prior session cleaned up
@@ -1773,7 +1773,7 @@ test('useWebRTC hook - missing or non-boolean roomDetails derives locked without
 test('useWebRTC hook - forced termination ignores pc.close() failure and completes failed-state cleanup', async () => {
   MockHookRTCPeerConnection.instances = [];
   const harness = createHookHarness();
-  harness.render({ appointmentId: 88, roomDetails: { canJoin: true, userRole: 'PATIENT', userName: 'Alice' } });
+  harness.render({ appointmentId: 88, roomDetails: { appointmentId: 88, canJoin: true, userRole: 'PATIENT', userName: 'Alice' } });
 
   await new Promise((r) => setTimeout(r, 50));
   const ws = harness.getLatestSocket();
@@ -2075,3 +2075,14 @@ test('VideoRoomModal - A->B->A switch clears cached A state, handles fetch error
   assert.doesNotMatch(harness.treeText(), /After Unmount/);
 });
 
+
+test('stale joinable room cannot open signaling for a different appointment', async () => {
+  const h = createHookHarness();
+  try {
+    const props = { appointmentId: 18, roomDetails: { appointmentId: 17, canJoin: true, userRole: 'DOCTOR' } };
+    h.render(props);
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(h.activeSockets.length, 0);
+    assert.equal(h.render(props).connectionState, 'locked');
+  } finally { h.unmount(); }
+});

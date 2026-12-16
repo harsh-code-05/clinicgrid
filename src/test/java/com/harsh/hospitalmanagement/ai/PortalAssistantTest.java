@@ -43,6 +43,14 @@ class PortalAssistantTest {
         }
     }
 
+    @Test void videoModeAndCityStaySeparate() {
+        assertEquals("video cardiologist in kanpur", PortalAssistant.normalize("cardiologist in Kanpur video"));
+        assertEquals("cardiologist in kanpur nagar", PortalAssistant.normalize("cardiologist Kanpur Nagar mein dikhao"));
+        assertEquals("video cardiologist in delhi", PortalAssistant.resolve("in Delhi video?", List.of("cardiologist in Pune")));
+        assertEquals("video cardiologist in delhi", PortalAssistant.resolve("and video?", List.of("and video", "cardiologist in Delhi")));
+        assertEquals(PortalRequest.Kind.HELLO, PortalRequest.from("hlo", List.of(), 0).kind());
+    }
+
     @Test void videoQueries() {
         assertEquals("cardiologist doctor in kanpur nagar", PortalAssistant.normalize("Kanpur Nagar Cardiologist doctor"));
         assertEquals("show me the best cardiologist doctor in mumbai", PortalAssistant.normalize("show me the best cardiologis doctor in Mumbai"));
@@ -72,6 +80,7 @@ class PortalAssistantTest {
         assertFalse(reply.contains("All locations"));
         assertFalse(reply.contains("Select a date"));
         portal.reply("cardiologist near me", null);
+        portal.reply("cardiologist doctor near me", null);
         verifyNoMoreInteractions(doctors);
         verifyNoInteractions(groq);
     }

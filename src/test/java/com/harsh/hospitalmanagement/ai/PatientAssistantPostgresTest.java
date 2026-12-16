@@ -85,6 +85,8 @@ class PatientAssistantPostgresTest {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private PlatformTransactionManager transactionManager;
 
+    @org.springframework.test.context.bean.override.mockito.MockitoBean
+    private PortalAssistant portalAssistant;
     @MockitoSpyBean private FaqChatbot chatbot;
 
     private User user1;
@@ -103,6 +105,8 @@ class PatientAssistantPostgresTest {
     @DynamicPropertySource
     static void configureDisposablePostgres(DynamicPropertyRegistry registry) {
         PostgresTestTarget.registerProperties(registry);
+        registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
+        registry.add("hms.ai.provider", () -> "LOCAL");
     }
 
     @BeforeEach

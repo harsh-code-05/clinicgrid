@@ -6,10 +6,12 @@ function parseSessionTime(sid) {
 }
 
 export function useWebRTC({ appointmentId, roomDetails, onCallEnded }) {
+  const canJoin = roomDetails?.canJoin === true
+    && roomDetails.appointmentId != null && String(roomDetails.appointmentId) === String(appointmentId);
   const [localStream, setLocalStream] = useState(null);
   const [remoteStream, setRemoteStream] = useState(null);
   const [connectionState, setConnectionState] = useState(
-    roomDetails?.canJoin ? 'initializing' : 'locked',
+    canJoin ? 'initializing' : 'locked',
   );
   const [isMuted, setIsMuted] = useState(false);
   const [isVideoOff, setIsVideoOff] = useState(false);
@@ -124,9 +126,7 @@ export function useWebRTC({ appointmentId, roomDetails, onCallEnded }) {
   }, [appointmentId]);
 
   useEffect(() => {
-    if (!roomDetails || roomDetails.canJoin !== true) {
-      return;
-    }
+    if (!canJoin) return;
 
     // Set initiator based on loaded room details
     isInitiatorRef.current = roomDetails.userRole === 'DOCTOR';
@@ -317,11 +317,7 @@ export function useWebRTC({ appointmentId, roomDetails, onCallEnded }) {
                 setLocalStream(null);
               }
               if (pcRef.current) {
-                try {
-                  pcRef.current.close();
-                } catch {
-                  // Intentional no-op: peer connection close errors must not abort forced termination cleanup.
-                }
+                try { pcRef.current.close(); } catch { /* Already closed during teardown. */ }
                 pcRef.current = null;
               }
               setRemoteStream(null);
@@ -655,9 +651,9 @@ export function useWebRTC({ appointmentId, roomDetails, onCallEnded }) {
       isMounted = false;
       cleanup();
     };
-  }, [appointmentId, roomDetails, cleanup]);
+  }, [appointmentId, roomDetails, cleanup, canJoin]);
 
-  const effectiveConnectionState = (!roomDetails || roomDetails.canJoin !== true) ? 'locked' : connectionState;
+  const effectiveConnectionState = canJoin ? connectionState : 'locked';
 
   return {
     localStream,
