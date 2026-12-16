@@ -33,6 +33,8 @@ class PortalAssistant {
         if (text.matches("(?s).*(reschedul|rebook|move appointment|change appointment).*"))
             return guide(faq.answer("reschedule appointment"));
         var topics = PortalPlan.topics(text);
+        if (!topics.contains(PortalPlan.Step.CANCEL) && text.matches("(?s).*(join|connect).*video.*|.*video.*(join|connect).*"))
+            topics = List.of(PortalPlan.Step.VIDEO);
         if (appointments != null && topics.contains(PortalPlan.Step.STATUS))
             return guide(PortalPlan.render(List.of(PortalPlan.Step.STATUS), lang) + "\n\n" + appointments);
         String directory = directory(text, lang);
@@ -53,6 +55,41 @@ class PortalAssistant {
 
     private static final Pattern CITY = Pattern.compile(
         "(?U)\\b(?:in|near|from) +([\\p{L}\\p{M}]+(?: +[\\p{L}\\p{M}]+){0,3})[?.! ]*$");
+
+    private static final Pattern SHORT_CITY = Pattern.compile(
+        "(?U)(?:(?:and|what about|how about|aur) +)?(?:in +([\\p{L}\\p{M}]+(?: +[\\p{L}\\p{M}]+){0,2})|([\\p{L}\\p{M}]+(?: +[\\p{L}\\p{M}]+){0,2}) +(?:mein|में))");
+    private static String clean(String input) {
+        return input.strip().toLowerCase(Locale.ROOT).replaceFirst("[ ?!.]+$", "");
+    }
+
+    static boolean followUp(String input) {
+        String q = clean(input);
+        return q.matches("and video|video mein|वीडियो में|video me|video bhi|what about video|how do i book it|book it|how to book it|kaise book karu|how do i join it|how do i cancel it|explain again|phir se batao")
+                || (!q.equals("greet me") && !q.equals("near me") && !q.equals("help me")
+                    && SHORT_CITY.matcher(q).matches());
+    }
+
+    // Reconstruct only contiguous follow-ups locally. Never include chat text in PortalRequest.
+    static String resolve(String input, List<String> newestFirst) {
+        int i = 0;
+        while (i < newestFirst.size() && followUp(newestFirst.get(i))) i++;
+        if (i == newestFirst.size()) return input;
+        String base = clean(newestFirst.get(i));
+        for (int j = i - 1; j >= -1; j--) {
+            String q = clean(j < 0 ? input : newestFirst.get(j));
+            if (q.contains("video") || q.contains("वीडियो")) base = "video " + base;
+            else if (q.contains("book")) base = "book appointment" + (base.contains("video") ? " video" : "");
+            else if (q.contains("join")) base = "join video appointment";
+            else if (q.contains("cancel")) base = "cancel appointment";
+            else if (!q.equals("explain again") && !q.equals("phir se batao")) {
+                var city = SHORT_CITY.matcher(q);
+                if (!city.matches() || !base.matches("(?Us).*\\b(doctors?|[a-z]+ologists?|specialist)\\b.*")) return input;
+                base = CITY.matcher(base).replaceFirst("").strip() + " in "
+                        + (city.group(1) == null ? city.group(2) : city.group(1));
+            }
+        }
+        return base;
+    }
 
     private static String guideCity(int lang) {
         return List.of("Please include the specialty and city, for example, cardiologist in Mumbai.",

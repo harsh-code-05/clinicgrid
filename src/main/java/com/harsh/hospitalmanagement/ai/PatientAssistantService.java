@@ -119,11 +119,11 @@ public class PatientAssistantService {
 
         // 5. Remote AI inference (EXECUTED OUTSIDE DATABASE TRANSACTION AND ROW LOCK)
         String prompt = content;
-        if (aiEngine.isGroqEnabled() && content.matches("(?iu)(and video|video mein|वीडियो में|video me|video bhi)[ ?]*")) {
-            // Resolve one elliptical follow-up only inside this owned session.
-            var last = messages.findRecent(sessionId, Long.MAX_VALUE, PageRequest.of(0, 2));
-            prompt = last.stream().filter(m -> m.getRole() == AiChatMessage.Role.USER)
-                    .map(m -> m.getContent() + " " + content).findFirst().orElse(content);
+        if (aiEngine.isGroqEnabled() && PortalAssistant.followUp(content)) {
+            var recent = messages.findRecent(sessionId, Long.MAX_VALUE, PageRequest.of(0, 8));
+            var questions = recent.stream().filter(m -> m.getRole() == AiChatMessage.Role.USER)
+                    .map(AiChatMessage::getContent).toList();
+            prompt = PortalAssistant.resolve(content, questions);
         }
         AiResponse aiResponse = aiEngine.generateResponse(prompt, appointmentContext);
 

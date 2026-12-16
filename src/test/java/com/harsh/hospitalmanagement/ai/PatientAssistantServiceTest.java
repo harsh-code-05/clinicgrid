@@ -93,6 +93,21 @@ class PatientAssistantServiceTest {
     }
 
     @Test
+    void followUpsUseOnlyThisConversationAndPersistOriginalText() {
+        when(aiEngine.isGroqEnabled()).thenReturn(true);
+        var who = patient();
+        var first = session(who);
+        var other = session(who);
+        service.send(who, first.id(), request("cardiologist in Delhi"));
+        service.send(who, other.id(), request("dermatologist in Pune"));
+        var turn = service.send(who, first.id(), request("in Mumbai?"));
+        assertThat(turn.messages().getFirst().content()).isEqualTo("in Mumbai?");
+        verify(aiEngine).generateResponse("cardiologist in mumbai", null);
+        service.send(who, first.id(), request("and video?"));
+        verify(aiEngine).generateResponse("video cardiologist in mumbai", null);
+    }
+
+    @Test
     void ownedConversationPersistsAcrossServiceCallsAndRetrievalIsOrdered() {
         var who = patient();
         var session = session(who);
