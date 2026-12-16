@@ -1,0 +1,24 @@
+name: Check portal assistant
+on:
+  push:
+    branches: [codex/groq-portal-check]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci && npm run build && node --test tests/ai-assistant-ui.test.mjs
+        working-directory: frontend
+      - run: mvn -B test
