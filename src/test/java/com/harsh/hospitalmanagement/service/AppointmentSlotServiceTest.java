@@ -4,13 +4,18 @@ import com.harsh.hospitalmanagement.entity.AppointmentSlot;
 import com.harsh.hospitalmanagement.entity.Doctor;
 import com.harsh.hospitalmanagement.entity.DoctorAvailability;
 import com.harsh.hospitalmanagement.entity.User;
+import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.SlotStatus;
+import com.harsh.hospitalmanagement.enums.VerificationStatus;
 import com.harsh.hospitalmanagement.exception.BadRequestException;
 import com.harsh.hospitalmanagement.exception.ConflictException;
+import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.repository.AppointmentRepository;
 import com.harsh.hospitalmanagement.repository.AppointmentSlotRepository;
+import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorAvailabilityRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
+import com.harsh.hospitalmanagement.repository.UserRepository;
 import com.harsh.hospitalmanagement.security.LocalAccount;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -65,17 +70,30 @@ class AppointmentSlotServiceTest {
     @Mock
     private AppointmentRepository appointmentRepository;
 
+    @Mock
+    private DoctorApplicationRepository doctorApplicationRepository;
+
+    @Mock
+    private UserRepository userRepository;
+
     private AppointmentSlotService service;
     private Doctor doctor;
 
     @BeforeEach
     void setUp() {
-        service = new AppointmentSlotService(slotRepository, availabilityRepository, doctorRepository, appointmentRepository);
+        service = new AppointmentSlotService(
+                slotRepository, availabilityRepository, doctorRepository, appointmentRepository,
+                doctorApplicationRepository, userRepository, Clock.system(IST));
         User user = new User();
         user.setId(DOCTOR_ACCOUNT.id());
+        user.setRole(Role.DOCTOR);
         doctor = new Doctor();
         doctor.setId(DOCTOR_ID);
         doctor.setUser(user);
+        doctor.setVerificationStatus(VerificationStatus.VERIFIED);
+        lenient().when(doctorRepository.findById(DOCTOR_ID)).thenReturn(Optional.of(doctor));
+        lenient().when(userRepository.findRoleById(DOCTOR_ACCOUNT.id())).thenReturn(Optional.of(Role.DOCTOR));
+        lenient().when(userRepository.findRoleById(ADMIN_ACCOUNT.id())).thenReturn(Optional.of(Role.ADMIN));
     }
 
     @ParameterizedTest
@@ -88,6 +106,7 @@ class AppointmentSlotServiceTest {
     })
     void generatesOnlyFullSlotsWithinTheSameDay(String start, String end, String intervals) {
         givenAvailability(start, end);
+        when(doctorApplicationRepository.isEligibleForDoctorOperations(DOCTOR_ACCOUNT.id())).thenReturn(true);
         List<String> expected = intervals.isEmpty() ? List.of() : List.of(intervals.split(";"));
         List<String> checked = new ArrayList<>();
         // The lookup guard is intentionally unused when the window fits no slots.
@@ -129,6 +148,7 @@ class AppointmentSlotServiceTest {
     @CsvSource({"22:30, 00:30", "09:00, 09:00"})
     void rejectsUnsupportedOvernightOrZeroLengthAvailability(String start, String end) {
         givenAvailability(start, end);
+        when(doctorApplicationRepository.isEligibleForDoctorOperations(DOCTOR_ACCOUNT.id())).thenReturn(true);
 
         assertTimeoutPreemptively(Duration.ofSeconds(3), () ->
                 assertThatThrownBy(() -> service.generateSlots(AVAILABILITY_ID, DOCTOR_ACCOUNT, false))
@@ -142,7 +162,8 @@ class AppointmentSlotServiceTest {
         // 2030-01-15 10:00 IST == 2030-01-15T04:30:00Z
         AppointmentSlotService clockedService = new AppointmentSlotService(
                 slotRepository, availabilityRepository, doctorRepository, appointmentRepository,
-                Clock.fixed(Instant.parse("2030-01-15T04:30:00Z"), IST));
+                doctorApplicationRepository, userRepository, Clock.fixed(Instant.parse("2030-01-15T04:30:00Z"), IST));
+        when(doctorApplicationRepository.isEligibleForDoctorOperations(DOCTOR_ACCOUNT.id())).thenReturn(true);
 
         AppointmentSlot startingNow = slot(1L, LocalTime.of(10, 0), SlotStatus.AVAILABLE);
         AppointmentSlot future = slot(2L, LocalTime.of(10, 30), SlotStatus.AVAILABLE);
@@ -157,7 +178,7 @@ class AppointmentSlotServiceTest {
     void unblockSlotTransitionsBlockedFutureSlotToRetiredAvailable() {
         AppointmentSlotService clockedService = new AppointmentSlotService(
                 slotRepository, availabilityRepository, doctorRepository, appointmentRepository,
-                Clock.fixed(Instant.parse("2030-01-15T04:00:00Z"), IST));
+                doctorApplicationRepository, userRepository, Clock.fixed(Instant.parse("2030-01-15T04:00:00Z"), IST));
 
         UUID oldOffer = UUID.randomUUID();
         AppointmentSlot blocked = slot(77L, LocalTime.of(10, 0), SlotStatus.BLOCKED);
@@ -180,7 +201,7 @@ class AppointmentSlotServiceTest {
     void unblockSlotRejectsOverlappingConfirmedAppointmentOrNonBlockedSlot() {
         AppointmentSlotService clockedService = new AppointmentSlotService(
                 slotRepository, availabilityRepository, doctorRepository, appointmentRepository,
-                Clock.fixed(Instant.parse("2030-01-15T04:00:00Z"), IST));
+                doctorApplicationRepository, userRepository, Clock.fixed(Instant.parse("2030-01-15T04:00:00Z"), IST));
 
         AppointmentSlot available = slot(78L, LocalTime.of(10, 0), SlotStatus.AVAILABLE);
         when(slotRepository.findDoctorIdById(78L)).thenReturn(Optional.of(DOCTOR_ID));
@@ -225,5 +246,144 @@ class AppointmentSlotServiceTest {
         when(availabilityRepository.findDoctorIdById(AVAILABILITY_ID)).thenReturn(Optional.of(DOCTOR_ID));
         when(doctorRepository.findByIdForUpdate(DOCTOR_ID)).thenReturn(Optional.of(doctor));
         when(availabilityRepository.findById(AVAILABILITY_ID)).thenReturn(Optional.of(availability));
+    }
+
+    @Test
+    void publicSlotRetrievalRequiresApprovedApplicationAndDoctorRole() {
+        AppointmentSlotService guardedService = new AppointmentSlotService(
+                slotRepository, availabilityRepository, doctorRepository, appointmentRepository,
+                doctorApplicationRepository, userRepository, Clock.fixed(Instant.parse("2030-01-15T04:00:00Z"), IST));
+
+        AppointmentSlot offer = slot(10L, LocalTime.of(10, 0), SlotStatus.AVAILABLE);
+        lenient().when(slotRepository.findBookableByDoctorAndDate(DOCTOR_ID, DATE)).thenReturn(List.of(offer));
+        lenient().when(slotRepository.findDiscoverableOffers(DOCTOR_ID, DATE)).thenReturn(List.of(offer));
+
+        // Unstubbed mock returns false (fail-closed)
+        assertThat(guardedService.getAvailableSlots(DOCTOR_ID, DATE)).isEmpty();
+        assertThat(guardedService.getDiscoverableOffers(DOCTOR_ID, DATE)).isEmpty();
+
+        when(doctorApplicationRepository.isEligibleForDoctorOperations(DOCTOR_ACCOUNT.id()))
+                .thenReturn(true);
+        assertThat(guardedService.getAvailableSlots(DOCTOR_ID, DATE)).containsExactly(offer);
+        assertThat(guardedService.getDiscoverableOffers(DOCTOR_ID, DATE)).containsExactly(offer);
+
+        when(userRepository.findRoleById(DOCTOR_ACCOUNT.id())).thenReturn(Optional.of(Role.PATIENT));
+        assertThat(guardedService.getAvailableSlots(DOCTOR_ID, DATE)).isEmpty();
+        assertThat(guardedService.getDiscoverableOffers(DOCTOR_ID, DATE)).isEmpty();
+
+        doctor.getUser().setRole(Role.PATIENT);
+        assertThat(guardedService.getAvailableSlots(DOCTOR_ID, DATE)).isEmpty();
+        assertThat(guardedService.getDiscoverableOffers(DOCTOR_ID, DATE)).isEmpty();
+    }
+
+    @Test
+    void generateSlotsRejectsDemotedDoctorRoleAndUnapprovedApplicationsEvenForAdmin() {
+        givenAvailability("09:00", "10:00");
+        assertThatThrownBy(() -> service.generateSlots(AVAILABILITY_ID, DOCTOR_ACCOUNT, false))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Doctor application must be approved before appointment slots can be generated");
+        assertThatThrownBy(() -> service.generateSlots(AVAILABILITY_ID, ADMIN_ACCOUNT, true))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Doctor application must be approved before appointment slots can be generated");
+
+        when(userRepository.findRoleById(DOCTOR_ACCOUNT.id())).thenReturn(Optional.of(Role.PATIENT));
+        assertThatThrownBy(() -> service.generateSlots(AVAILABILITY_ID, DOCTOR_ACCOUNT, false))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Doctor role is required to generate appointment slots");
+        assertThatThrownBy(() -> service.generateSlots(AVAILABILITY_ID, ADMIN_ACCOUNT, true))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Doctor role is required to generate appointment slots");
+
+        doctor.getUser().setRole(Role.PATIENT);
+        assertThatThrownBy(() -> service.generateSlots(AVAILABILITY_ID, DOCTOR_ACCOUNT, false))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Doctor role is required to generate appointment slots");
+        assertThatThrownBy(() -> service.generateSlots(AVAILABILITY_ID, ADMIN_ACCOUNT, true))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Doctor role is required to generate appointment slots");
+
+        // Stale admin claim fails when DB user is no longer ADMIN
+        when(userRepository.findRoleById(ADMIN_ACCOUNT.id())).thenReturn(Optional.of(Role.PATIENT));
+        assertThatThrownBy(() -> service.generateSlots(AVAILABILITY_ID, ADMIN_ACCOUNT, true))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Admin access is required");
+
+        when(slotRepository.findDoctorIdById(77L)).thenReturn(Optional.of(DOCTOR_ID));
+        assertThatThrownBy(() -> service.unblockSlot(77L, ADMIN_ACCOUNT))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Only admins can unblock appointment slots");
+        verify(slotRepository, never()).findByIdForUpdate(any());
+        verify(slotRepository, never()).save(any());
+        verify(slotRepository, never()).saveAll(any());
+    }
+
+    @Test
+    void constructorRejectsNullDependenciesAndMissingUserIdFailsClosed() {
+        assertThatThrownBy(() -> new AppointmentSlotService(
+                slotRepository, availabilityRepository, doctorRepository, appointmentRepository,
+                null, userRepository, Clock.system(IST)))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessage("DoctorApplicationRepository is required");
+        assertThatThrownBy(() -> new AppointmentSlotService(
+                slotRepository, availabilityRepository, doctorRepository, appointmentRepository,
+                doctorApplicationRepository, null, Clock.system(IST)))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessage("UserRepository is required");
+
+        doctor.getUser().setId(null);
+        assertThat(service.getAvailableSlots(DOCTOR_ID, DATE)).isEmpty();
+        assertThat(service.getDiscoverableOffers(DOCTOR_ID, DATE)).isEmpty();
+    }
+
+    @Test
+    void generateSlotsAndUnblockSlotAbortAfterLockWaitIfSessionWasRevoked() {
+        var registry = new com.harsh.hospitalmanagement.websocket.HttpSessionRevocationRegistry();
+        AppointmentSlotService guardedService = new AppointmentSlotService(
+                slotRepository, availabilityRepository, doctorRepository, appointmentRepository,
+                doctorApplicationRepository, userRepository, Clock.system(IST), registry);
+
+        var sessionGen = new org.springframework.mock.web.MockHttpSession();
+        var reqGen = new org.springframework.mock.web.MockHttpServletRequest();
+        reqGen.setSession(sessionGen);
+        when(availabilityRepository.findDoctorIdById(AVAILABILITY_ID)).thenReturn(Optional.of(DOCTOR_ID));
+        when(doctorRepository.findByIdForUpdate(DOCTOR_ID)).thenAnswer(invocation -> {
+            registry.markSessionRevoked(sessionGen.getId());
+            return Optional.of(doctor);
+        });
+
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+                new org.springframework.web.context.request.ServletRequestAttributes(reqGen));
+        try {
+            assertThatThrownBy(() -> guardedService.generateSlots(AVAILABILITY_ID, DOCTOR_ACCOUNT, false))
+                    .isInstanceOf(ConflictException.class)
+                    .hasMessage("Your signed-in session expired or changed. Please sign in and try again.");
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+        }
+
+        AppointmentSlot blocked = slot(79L, LocalTime.of(10, 0), SlotStatus.BLOCKED);
+        var sessionUnblock = new org.springframework.mock.web.MockHttpSession();
+        var reqUnblock = new org.springframework.mock.web.MockHttpServletRequest();
+        reqUnblock.setSession(sessionUnblock);
+        when(userRepository.findRoleById(ADMIN_ACCOUNT.id())).thenReturn(Optional.of(Role.ADMIN));
+        when(slotRepository.findDoctorIdById(79L)).thenReturn(Optional.of(DOCTOR_ID));
+        when(doctorRepository.findByIdForUpdate(DOCTOR_ID)).thenReturn(Optional.of(doctor));
+        when(slotRepository.findByIdForUpdate(79L)).thenAnswer(invocation -> {
+            registry.markSessionRevoked(sessionUnblock.getId());
+            return Optional.of(blocked);
+        });
+
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+                new org.springframework.web.context.request.ServletRequestAttributes(reqUnblock));
+        try {
+            assertThatThrownBy(() -> guardedService.unblockSlot(79L, ADMIN_ACCOUNT))
+                    .isInstanceOf(ConflictException.class)
+                    .hasMessage("Your signed-in session expired or changed. Please sign in and try again.");
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+        }
+
+        verify(slotRepository, never()).save(any());
+        verify(slotRepository, never()).saveAll(any());
     }
 }

@@ -130,6 +130,19 @@ class PatientServiceTest {
     }
 
     @Test
+    void createMyPatientProfile_nonUniqueIntegrityViolationDoesNotClaimDuplicateProfile() {
+        when(userRepository.findById(account("patient@example.com").id())).thenReturn(Optional.of(patientUser));
+        when(patientRepository.findByUser_Id(account("patient@example.com").id())).thenReturn(Optional.empty());
+        var notNullViolation = new java.sql.SQLException("null value in column first_name", "23502");
+        when(patientRepository.save(any(Patient.class)))
+                .thenThrow(new DataIntegrityViolationException("could not execute statement", notNullViolation));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        patientService.createMyPatientProfile(account("patient@example.com").id(), profileRequest))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
     void getPatientByUserId_success() {
         Patient p = new Patient();
         p.setId(1L);
@@ -149,5 +162,22 @@ class PatientServiceTest {
         assertThrows(ResourceNotFoundException.class, () ->
                 patientService.getPatientByUserId(account("patient@example.com").id())
         );
+    }
+
+    @Test
+    void getPatientByIdForUser_rejectsStaleAdminFlagWhenDatabaseRoleIsNotAdmin() {
+        Patient patient = new Patient();
+        patient.setId(77L);
+        patient.setUser(patientUser);
+
+        when(userRepository.findRoleById(10L)).thenReturn(Optional.of(Role.PATIENT));
+        when(patientRepository.findById(77L)).thenReturn(Optional.of(patient));
+        assertThrows(ForbiddenException.class, () -> patientService.getPatientByIdForUser(77L, 10L, true));
+
+        when(userRepository.findRoleById(10L)).thenReturn(Optional.empty());
+        assertThrows(ForbiddenException.class, () -> patientService.getPatientByIdForUser(77L, 10L, true));
+
+        when(userRepository.findRoleById(99L)).thenReturn(Optional.of(Role.ADMIN));
+        assertSame(patient, patientService.getPatientByIdForUser(77L, 99L, true));
     }
 }

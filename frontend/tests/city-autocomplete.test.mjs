@@ -36,6 +36,22 @@ const MUMBAI_CENTRAL = {
   parentCity: 'Mumbai',
 };
 const NEARBY_MUMBAI = { ...MUMBAI, source: 'GOOGLE_GEOCODING' };
+const BANDRA_AREA = {
+  id: 'loc-mumbai-bandra',
+  name: 'Bandra',
+  state: 'Maharashtra',
+  parentCity: 'Mumbai',
+  type: 'AREA',
+  source: 'LOCAL_DIRECTORY',
+};
+const OFFLINE_NEARBY_MUMBAI = {
+  id: 'loc-city-mumbai',
+  name: 'Mumbai',
+  state: 'Maharashtra',
+  type: 'CITY',
+  source: 'LOCAL_DIRECTORY',
+  placeId: 'loc-city-mumbai',
+};
 const KANCHIPURAM = lgdDistrict('574', 'Kanchipuram', 'Tamil Nadu');
 const MUMBAI_DISTRICT = lgdDistrict('479', 'Mumbai', 'Maharashtra');
 const results = (suggestions, googleStatus = 'AVAILABLE') => ({ data: { suggestions, googleStatus } });
@@ -749,3 +765,114 @@ test('editing the input discards a stale geolocation callback before it transmit
   assert.equal(apiCalls.length, 1);
   assert.equal(apiCalls[0].url, '/v2/discovery/cities');
 });
+
+test('local directory area suggestion (Bandra) is suggested and selectable without Place Details call', async () => {
+  let submitted;
+  const { render, apiCalls } = await setup({
+    onSubmit: (form) => { submitted = form; },
+    apiHandlers: {
+      get: async () => results([BANDRA_AREA], 'DISABLED'),
+    },
+  });
+
+  findInput(await render()).props.onChange({ target: { value: 'bandra' } });
+  await pastDebounce();
+  const tree = await render();
+  const [option] = findOptions(tree);
+  assert.match(text(option), /Bandra.*Mumbai.*Maharashtra.*AREA/);
+  // No Google attribution image for local directory
+  assert.equal(nodes(tree).some((node) => node.type === 'img'), false);
+
+  await option.props.onClick();
+  const committedTree = await render();
+  assert.equal(findInput(committedTree).props.value, 'Bandra, Mumbai, Maharashtra');
+  // Did not make any POST /resolve request
+  assert.equal(apiCalls.filter((c) => c.url.includes('/resolve')).length, 0);
+
+  committedTree.props.onSubmit({ preventDefault() {} });
+  assert.equal(submitted?.locationId, 'loc-mumbai-bandra');
+  assert.equal(submitted?.locationType, 'AREA');
+  assert.equal(submitted?.locationName, 'Bandra');
+  assert.equal(submitted?.locationState, 'Maharashtra');
+  assert.equal(submitted?.locationParentCity, 'Mumbai');
+});
+
+test('short input of 1 character displays hint to type at least 2 characters', async () => {
+  const { render, apiCalls } = await setup();
+  findInput(await render()).props.onChange({ target: { value: 'b' } });
+  const tree = await render();
+  assert.match(text(findStatus(tree)), /Type at least 2 characters to search/);
+  assert.equal(apiCalls.length, 0);
+});
+
+test('geolocation with offline nearby city response (source LOCAL_DIRECTORY) commits cleanly without Place Details', async () => {
+  let submitted;
+  const { render, apiCalls } = await setup({
+    onSubmit: (form) => { submitted = form; },
+    geolocation: {
+      getCurrentPosition: (success) => success({ coords: { latitude: 19.0596, longitude: 72.8295 } }),
+    },
+    apiHandlers: {
+      post: async (url, body, config) => {
+        apiCalls.push({ url, body, config });
+        if (url === '/v2/discovery/locations/nearby') return { data: OFFLINE_NEARBY_MUMBAI };
+        return { data: null };
+      },
+    },
+  });
+
+  findInput(await render()).props.onFocus();
+  const open = await render();
+  findNearbyOption(open).props.onClick();
+  await flush();
+  const tree = await render();
+  assert.match(text(tree), /Select the nearby city to use it/);
+  const [nearbyCity] = findOptions(tree);
+  assert.match(text(nearbyCity), /Mumbai.*Maharashtra.*CITY/);
+  await nearbyCity.props.onClick();
+
+  const committedTree = await render();
+  assert.equal(findInput(committedTree).props.value, 'Mumbai, Maharashtra');
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, '/v2/discovery/locations/nearby');
+
+  committedTree.props.onSubmit({ preventDefault() {} });
+  assert.equal(submitted?.locationId, 'loc-city-mumbai');
+  assert.equal(submitted?.locationType, 'CITY');
+});
+
+test('invalid geolocation coordinates display error message without API call', async () => {
+  const { render, apiCalls } = await setup({
+    geolocation: {
+      getCurrentPosition: (success) => success({ coords: { latitude: 999.0, longitude: 72.8295 } }),
+    },
+  });
+
+  findInput(await render()).props.onFocus();
+  findNearbyOption(await render()).props.onClick();
+  await flush();
+  const tree = await render();
+  assert.match(text(findStatus(tree)), /Your location is unavailable/);
+  assert.equal(apiCalls.length, 0);
+});
+
+for (const [name, failure, message] of [
+  ['unsupported location', { response: { status: 422 } }, /No supported location was found near you/],
+  ['network failure', { code: 'ERR_NETWORK' }, /Unable to connect to the location service/],
+]) {
+  test(`reverse geocoding distinguishes ${name} from browser permission errors`, async () => {
+    const { render } = await setup({
+      geolocation: {
+        getCurrentPosition: (success) => success({ coords: { latitude: 19.06, longitude: 72.86 } }),
+      },
+      apiHandlers: { post: async () => { throw failure; } },
+    });
+
+    findInput(await render()).props.onFocus();
+    findNearbyOption(await render()).props.onClick();
+    await flush();
+    const tree = await render();
+    assert.match(text(findStatus(tree)), message);
+    assert.equal(findOptions(tree).length, 0);
+  });
+}

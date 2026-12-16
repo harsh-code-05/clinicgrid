@@ -7,10 +7,22 @@ import org.springframework.data.repository.query.Param;
 
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.util.List;
 import java.util.Optional;
 
 public interface DoctorAvailabilityRepository
         extends JpaRepository<DoctorAvailability, Long> {
+
+    List<DoctorAvailability> findByDoctor_IdAndDateBetweenOrderByDateAscStartTimeAscIdAsc(
+            Long doctorId, LocalDate fromDate, LocalDate toDate);
+
+    @Query("""
+            SELECT DISTINCT a FROM DoctorAvailability a
+            JOIN FETCH a.doctor d
+            LEFT JOIN FETCH a.location loc
+            WHERE a.id IN :ids
+            """)
+    List<DoctorAvailability> findAllWithTermsByIdIn(@Param("ids") List<Long> ids);
 
     @Query("SELECT a.doctor.id FROM DoctorAvailability a WHERE a.id = :id")
     Optional<Long> findDoctorIdById(@Param("id") Long id);

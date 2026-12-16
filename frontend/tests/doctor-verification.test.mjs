@@ -5,6 +5,10 @@ import vm from 'node:vm';
 import { transformWithOxc } from 'vite';
 import { createApiClient } from '../src/api/axios.js';
 import {
+  mutationErrorMessage,
+  requireAppointmentResult,
+  requireAppointmentsList,
+  requireDoctorManagementProfile,
   requireDoctorVerificationDetails,
   requireNoContentResponse,
   requireUploadedVerificationDocument,
@@ -22,6 +26,7 @@ import {
   validateRegistrationCredentialsForm,
   validateVerificationImageFile,
 } from '../src/utils/doctorVerification.js';
+import { formatFeeInr } from '../src/utils/doctorPractice.js';
 import { RequestSequencer, executeSequencedRequest } from '../src/utils/requestSequencer.js';
 
 function componentSource(relPath, fnName) {
@@ -335,12 +340,13 @@ test('DoctorDashboard exposes Verification tab keyed by doctorProfile.id', async
     useNavigate: () => () => {},
     api: {
       get: async (url) => {
-        if (url === '/doctors') return { data: [{ ...SAMPLE_PROFILE, user: { id: 9 } }] };
+        if (url === '/doctors/me') return { status: 200, headers: JSON_HEADERS, data: { ...SAMPLE_PROFILE } };
         if (url === '/appointments') return { data: [] };
         return { data: [] };
       },
     },
     AvailabilityManager: () => ({ type: 'div', props: {}, children: [] }),
+    DoctorPracticePanel: () => ({ type: 'section', props: { 'data-testid': 'doctor-practice-panel' }, children: [] }),
     DoctorVerificationPanel: (props) => {
       renderedPanelProps = props;
       return { type: 'section', props: { 'data-testid': 'doctor-verif-panel' }, children: [] };
@@ -349,7 +355,9 @@ test('DoctorDashboard exposes Verification tab keyed by doctorProfile.id', async
     AppointmentMetricsState: () => ({ type: 'div', props: {}, children: [] }),
     requireAppointmentResult: (r) => r.data,
     requireAppointmentsList: (r) => r.data,
+    requireDoctorManagementProfile: (r) => r.data,
     mutationErrorMessage: () => 'err',
+    formatFeeInr,
     RequestSequencer,
     executeSequencedRequest,
   });
@@ -737,4 +745,122 @@ test('credential inputs lock and ignore edits while verification submission is i
   assert.equal(nodes(tree).find((n) => n.props.id === 'verif-reg-number').props.value, 'NMC-2020-48129');
   assert.equal(nodes(tree).find((n) => n.props.id === 'verif-reg-number').props.disabled, true);
   unmount();
+});
+
+test('DoctorDashboard hides Join Video Call for confirmed IN_CLINIC visits and allows it for VIDEO visits', async () => {
+  const { code: dashboardCode } = await transformWithOxc(
+    componentSource('../src/pages/DoctorDashboard.jsx', 'DoctorDashboard'),
+    'DoctorDashboard.jsx',
+    { jsx: { runtime: 'classic', pragma: 'h', pragmaFrag: 'Fragment' } },
+  );
+  const hooks = [];
+  let cursor = 0;
+  let pendingEffects = [];
+  const context = vm.createContext({
+    h: makeElement,
+    Fragment: Symbol('Fragment'),
+    useState(initial) {
+      const cell = hooks[cursor++] ??= { value: typeof initial === 'function' ? initial() : initial };
+      return [cell.value, (next) => { cell.value = typeof next === 'function' ? next(cell.value) : next; }];
+    },
+    useRef(initial) {
+      return hooks[cursor++] ??= { current: initial };
+    },
+    useCallback(fn, deps) {
+      const i = cursor++;
+      if (!sameDeps(hooks[i]?.deps, deps)) hooks[i] = { fn, deps };
+      return hooks[i].fn;
+    },
+    useEffect(effect, deps) {
+      const i = cursor++;
+      if (!sameDeps(hooks[i]?.deps, deps)) {
+        pendingEffects.push(() => {
+          hooks[i]?.cleanup?.();
+          hooks[i] = { deps, cleanup: effect() };
+        });
+      }
+    },
+    useAuth: () => ({ user: { id: 9, email: 'doc@hms.test', role: 'DOCTOR' }, logout: async () => {}, formDrafts: { get: () => null } }),
+    useNavigate: () => () => {},
+    api: {
+      get: async (url) => {
+        if (url === '/doctors/me') return { status: 200, headers: JSON_HEADERS, data: { ...SAMPLE_PROFILE, verificationStatus: 'VERIFIED' } };
+        if (url === '/appointments/video-status') return { status: 200, headers: JSON_HEADERS, data: { enabled: true } };
+        if (url === '/appointments') {
+          return {
+            status: 200,
+            headers: JSON_HEADERS,
+            data: [
+              {
+                id: 501,
+                status: 'CONFIRMED',
+                reason: 'Clinic checkup',
+                createdAt: '2099-06-10T09:00:00',
+                patient: { firstName: 'Rohan', lastName: 'Das', dateOfBirth: '1990-01-01', phone: '9876543210' },
+                slot: { date: '2099-06-12', startTime: '09:00:00', endTime: '09:30:00' },
+                offerSnapshot: { consultationMode: 'IN_CLINIC', locationId: 10, clinicName: 'City Clinic', consultationFee: 700 },
+              },
+              {
+                id: 502,
+                status: 'CONFIRMED',
+                reason: 'Video follow-up',
+                createdAt: '2099-06-10T09:05:00',
+                patient: { firstName: 'Sita', lastName: 'Verma', dateOfBirth: '1992-02-02', phone: '9876543211' },
+                slot: { date: '2099-06-12', startTime: '11:00:00', endTime: '11:30:00' },
+                offerSnapshot: { consultationMode: 'VIDEO', locationId: null, consultationFee: 500 },
+              },
+            ],
+          };
+        }
+        return { status: 200, headers: JSON_HEADERS, data: [] };
+      },
+    },
+    AvailabilityManager: () => ({ type: 'div', props: {}, children: [] }),
+    DoctorPracticePanel: () => ({ type: 'div', props: {}, children: [] }),
+    DoctorVerificationPanel: () => ({ type: 'div', props: {}, children: [] }),
+    AppointmentListState: (props) => ({ type: 'div', props: {}, children: props.children }),
+    AppointmentMetricsState: () => ({ type: 'div', props: {}, children: [] }),
+    VideoRoomModal: () => null,
+    requireAppointmentResult,
+    requireAppointmentsList,
+    requireDoctorManagementProfile,
+    mutationErrorMessage,
+    MAX_CANCELLATION_REASON_LENGTH: 500,
+    buildCancelRequestPayload: () => ({}),
+    validateCancellationReason: () => ({ valid: true }),
+    formatCancellationNotice: () => '',
+    formatCancelledByRole: () => '',
+    formatSlotOutcomeLabel: () => '',
+    formatCancelledAt: () => '',
+    shouldRefreshAfterCancelError: () => false,
+    formatFeeInr,
+    RequestSequencer,
+    executeSequencedRequest,
+  });
+  const Dashboard = vm.runInContext(`${dashboardCode}; DoctorDashboard;`, context);
+  const runRender = () => {
+    cursor = 0;
+    const tree = Dashboard();
+    const effects = pendingEffects;
+    pendingEffects = [];
+    effects.forEach((fn) => fn());
+    return tree;
+  };
+  runRender();
+  await flush();
+  runRender();
+  await flush();
+  const tree = runRender();
+  const joinButtons = nodes(tree).filter((n) => n.type === 'button' && text(n).includes('Join Video Call'));
+  assert.equal(joinButtons.length, 1);
+  const cards = nodes(tree).filter((n) => n.props?.className === 'appointment-card');
+  assert.equal(cards.length, 2);
+  assert.doesNotMatch(text(cards[0]), /Join Video Call/);
+  assert.match(text(cards[0]), /In-Clinic/);
+  assert.match(text(cards[0]), /City Clinic/);
+  assert.match(text(cards[0]), /₹700\.00/);
+  assert.match(text(cards[1]), /Join Video Call/);
+  assert.match(text(cards[1]), /Video Consultation/);
+  assert.match(text(cards[1]), /₹500\.00/);
+  hooks.forEach((h) => h?.cleanup?.());
 });

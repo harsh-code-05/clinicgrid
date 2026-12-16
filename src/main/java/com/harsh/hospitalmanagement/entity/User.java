@@ -9,10 +9,13 @@ import lombok.Setter;
 import com.harsh.hospitalmanagement.enums.AuthProvider;
 
 
+import org.hibernate.annotations.DynamicUpdate;
+
 @Getter
 @Setter
 @NoArgsConstructor
 @AllArgsConstructor
+@DynamicUpdate
 @Entity
 @Table(name = "users")
 public class User {

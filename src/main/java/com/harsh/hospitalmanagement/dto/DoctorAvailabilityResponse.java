@@ -17,6 +17,7 @@ public class DoctorAvailabilityResponse {
     private LocalTime endTime;
     private Long locationId;
     private ConsultationMode consultationMode;
+    private boolean hasRetiredOffers;
 
     private DoctorResponse doctor;
 }

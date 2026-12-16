@@ -7,5 +7,5 @@ public record LocationSuggestion(String id, String name, String state, String pa
                                  Type type, Source source, String placeId) {
     public enum Type { CITY, AREA, DISTRICT }
 
-    public enum Source { GOOGLE_PLACES, GOOGLE_GEOCODING, LGD }
+    public enum Source { GOOGLE_PLACES, GOOGLE_GEOCODING, LGD, LOCAL_DIRECTORY }
 }

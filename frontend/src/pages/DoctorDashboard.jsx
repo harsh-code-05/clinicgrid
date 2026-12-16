@@ -1,13 +1,16 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api from '../api/axios';
-import { mutationErrorMessage, requireAppointmentResult, requireAppointmentsList } from '../api/responseValidation';
+import { mutationErrorMessage, requireAppointmentResult, requireAppointmentsList, requireDoctorManagementProfile } from '../api/responseValidation';
 import { useAuth } from '../context/useAuth';
 import AvailabilityManager from '../components/AvailabilityManager';
+import DoctorPracticePanel from '../components/DoctorPracticePanel';
 import DoctorVerificationPanel from '../components/DoctorVerificationPanel';
 import AppointmentListState from '../components/AppointmentListState';
 import AppointmentMetricsState from '../components/AppointmentMetricsState';
+import { VideoRoomModal } from '../components/VideoRoomModal';
 import { RequestSequencer, executeSequencedRequest } from '../utils/requestSequencer';
+import { formatFeeInr } from '../utils/doctorPractice';
 import { MAX_CANCELLATION_REASON_LENGTH, buildCancelRequestPayload, validateCancellationReason, formatCancellationNotice, formatCancelledByRole, formatSlotOutcomeLabel, formatCancelledAt, shouldRefreshAfterCancelError } from '../utils/appointmentCancellation';
 import './DoctorDashboard.css';
 
@@ -45,6 +48,16 @@ export default function DoctorDashboard() {
   const userEmail = user?.email;
   const userId = user?.id;
   const [doctorProfile, setDoctorProfile] = useState(null);
+  const handlePracticeProfileUpdated = useCallback((updatedProfile) => {
+    if (!updatedProfile || updatedProfile.id == null) {
+      return;
+    }
+    setDoctorProfile((prev) => (
+      prev && String(prev.id) === String(updatedProfile.id)
+        ? updatedProfile
+        : prev
+    ));
+  }, []);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -72,6 +85,9 @@ export default function DoctorDashboard() {
   // Cancel appointment modal state
   const [cancellingAppt, setCancellingAppt] = useState(null);
   const [cancelReason, setCancelReason] = useState('');
+  const [activeVideoApptId, setActiveVideoApptId] = useState(null);
+  const [videoConsultationEnabled, setVideoConsultationEnabled] = useState(false);
+  const [videoConsultationMessage, setVideoConsultationMessage] = useState('Video consultation is temporarily disabled pending security review.');
   const [isCancelling, setIsCancelling] = useState(false);
   const [cancelError, setCancelError] = useState('');
   const [cancelRefreshWarning, setCancelRefreshWarning] = useState('');
@@ -101,33 +117,57 @@ export default function DoctorDashboard() {
     };
   }, [getSequencer]);
 
-  // 1. Fetch Doctor Profile
+  useEffect(() => {
+    let active = true;
+    api.get('/appointments/video-status')
+      .then((res) => {
+        if (!active) return;
+        setVideoConsultationEnabled(res.data?.enabled === true);
+        if (res.data?.message) {
+          setVideoConsultationMessage(res.data.message);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setVideoConsultationEnabled(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // 1. Fetch Doctor Profile via authenticated /doctors/me contract
   const fetchDoctorProfile = useCallback(async () => {
     if (!userId) return;
+    const requestUserId = userId;
     setLoading(true);
     setError('');
 
     try {
-      const res = await api.get('/doctors');
-      const doctors = Array.isArray(res.data) ? res.data : [];
-      const match = doctors.find(
-        (doc) => doc.user?.id === userId,
-      );
-
-      if (match) {
-        setDoctorProfile(match);
-      } else {
+      const res = await api.get('/doctors/me');
+      const profile = requireDoctorManagementProfile(res);
+      if (!mountedRef.current || activeUserIdRef.current !== requestUserId) {
+        return;
+      }
+      setDoctorProfile(profile);
+    } catch (err) {
+      if (!mountedRef.current || activeUserIdRef.current !== requestUserId) {
+        return;
+      }
+      if (err.response?.status === 404) {
         setDoctorProfile(null);
         setError(
           `No active doctor profile is linked to account "${userEmail}". If you recently registered, your doctor application may still be pending administrative approval.`,
         );
+      } else {
+        setError(
+          mutationErrorMessage(err, 'Failed to load doctor profile. Please refresh.'),
+        );
       }
-    } catch (err) {
-      setError(
-        err.response?.data?.message || 'Failed to load doctor profile. Please refresh.',
-      );
     } finally {
-      setLoading(false);
+      if (mountedRef.current && activeUserIdRef.current === requestUserId) {
+        setLoading(false);
+      }
     }
   }, [userEmail, userId]);
 
@@ -175,10 +215,12 @@ export default function DoctorDashboard() {
     };
   }, [fetchDoctorProfile]);
 
+  const doctorProfileId = doctorProfile?.id ?? null;
+
   // Fetch appointments when doctor profile is loaded
   useEffect(() => {
     let ignore = false;
-    if (doctorProfile) {
+    if (doctorProfileId) {
       async function loadAppts() {
         if (!ignore) {
           await fetchAppointments();
@@ -189,13 +231,12 @@ export default function DoctorDashboard() {
     return () => {
       ignore = true;
     };
-  }, [doctorProfile, fetchAppointments]);
+  }, [doctorProfileId, fetchAppointments]);
 
   // Logout Handler
   const handleLogout = async () => {
     try {
-      await logout();
-      navigate('/login');
+      await logout(() => navigate('/login', { replace: true }));
     } catch (err) {
       console.error('Logout error:', err);
     }
@@ -331,7 +372,7 @@ export default function DoctorDashboard() {
     <div className="doctor-dashboard">
       <header className="dashboard-header">
         <div className="dashboard-brand">
-          <h1>Hospital Management System</h1>
+          <h1>ClinicGrid</h1>
           <span className="brand-badge">Doctor Portal</span>
         </div>
         <div className="dashboard-user-area">
@@ -355,6 +396,13 @@ export default function DoctorDashboard() {
             onClick={() => setActiveTab('appointments')}
           >
             My Appointments {appointmentsLoaded ? `(${totalCount})` : ''}
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${activeTab === 'practice' ? 'active' : ''}`}
+            onClick={() => setActiveTab('practice')}
+          >
+            Practice &amp; Clinics
           </button>
           <button
             type="button"
@@ -427,6 +475,17 @@ export default function DoctorDashboard() {
           </div>
         ) : doctorProfile ? (
           <>
+            {doctorProfile.verificationStatus === 'UNVERIFIED' && (
+              <div className="dashboard-alert alert-warning" role="alert" style={{ marginBottom: '20px' }}>
+                <div>
+                  <strong>Account Status: Pending Verification</strong>
+                  <p style={{ marginTop: '4px', fontSize: '13px' }}>
+                    Your doctor account has been registered and is pending administrative review. You can submit your credentials under the <strong>Verification</strong> tab. Availability scheduling and slot publishing will be activated once verified by an administrator.
+                  </p>
+                </div>
+              </div>
+            )}
+
             {/* Tab 1: My Appointments */}
             {activeTab === 'appointments' && (
               <>
@@ -534,6 +593,29 @@ export default function DoctorDashboard() {
                               {appt.reason || 'General Consultation'}
                             </div>
 
+                            {appt.offerSnapshot && (
+                              <div className="offer-snapshot-meta">
+                                <span className="offer-mode-badge">
+                                  {appt.offerSnapshot.consultationMode === 'VIDEO'
+                                    ? 'Video Consultation'
+                                    : 'In-Clinic'}
+                                </span>
+                                {appt.offerSnapshot.clinicName && (
+                                  <span>
+                                    <strong>{appt.offerSnapshot.clinicName}</strong>
+                                    {appt.offerSnapshot.clinicAddress
+                                      ? ` (${appt.offerSnapshot.clinicAddress})`
+                                      : ''}
+                                  </span>
+                                )}
+                                {appt.offerSnapshot.consultationFee != null && (
+                                  <span>
+                                    Fee: {formatFeeInr(appt.offerSnapshot.consultationFee)}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
                             {appt.status === 'CANCELLED' && (
                               <div className="cancellation-details">
                                 <div className="cancellation-details-title">Cancellation Details</div>
@@ -566,6 +648,12 @@ export default function DoctorDashboard() {
                               </div>
                             )}
 
+                            {doctorProfile?.verificationStatus !== 'VERIFIED' && (
+                              <div className="video-locked-notice">
+                                ⚠️ Verification pending — Video consultation room locked
+                              </div>
+                            )}
+
                             {/* Footer Meta */}
                             <div className="card-footer-meta">
                               Appointment #{appt.id} • Booked on{' '}
@@ -576,6 +664,26 @@ export default function DoctorDashboard() {
                           {/* Action Buttons for Confirmed Appointments */}
                           {appt.status === 'CONFIRMED' && (
                             <div className="card-actions">
+                              {doctorProfile?.verificationStatus === 'VERIFIED' && appt.offerSnapshot?.consultationMode !== 'IN_CLINIC' && (
+                                videoConsultationEnabled === true ? (
+                                  <button
+                                    type="button"
+                                    className="btn-join-video"
+                                    onClick={() => setActiveVideoApptId(appt.id)}
+                                  >
+                                    📹 Join Video Call
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn-join-video disabled"
+                                    disabled
+                                    title={videoConsultationMessage}
+                                  >
+                                    📹 Video Call (Disabled)
+                                  </button>
+                                )
+                              )}
                               <button
                                 type="button"
                                 className="btn-complete-appt"
@@ -603,7 +711,15 @@ export default function DoctorDashboard() {
               </>
             )}
 
-            {/* Tab 2: Availability & Slots */}
+            {/* Tab 2: Practice Locations & Fees */}
+            {activeTab === 'practice' && (
+              <DoctorPracticePanel
+                doctorProfile={doctorProfile}
+                onProfileUpdated={handlePracticeProfileUpdated}
+              />
+            )}
+
+            {/* Tab 3: Availability & Slots */}
             {activeTab === 'availability' && (
               <AvailabilityManager
                 doctorId={doctorProfile.id}
@@ -613,7 +729,7 @@ export default function DoctorDashboard() {
               />
             )}
 
-            {/* Tab 3: Professional Verification */}
+            {/* Tab 4: Professional Verification */}
             {activeTab === 'verification' && (
               <DoctorVerificationPanel doctorProfile={doctorProfile} />
             )}
@@ -766,6 +882,13 @@ export default function DoctorDashboard() {
             </div>
           </div>
         </div>
+      )}
+
+      {activeVideoApptId && (
+        <VideoRoomModal
+          appointmentId={activeVideoApptId}
+          onClose={() => setActiveVideoApptId(null)}
+        />
       )}
     </div>
   );

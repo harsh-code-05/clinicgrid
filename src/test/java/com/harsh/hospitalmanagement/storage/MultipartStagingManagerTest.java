@@ -362,6 +362,76 @@ class MultipartStagingManagerTest {
     }
 
     @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void scheduledCleanupCleansAbandonedStagingFiles(@TempDir Path tempDir) throws IOException {
+        isolateTempRoot(tempDir);
+        Path stagingDir = tempDir.resolve("scheduled-staging");
+        MultipartStagingManager manager = new MultipartStagingManager(stagingDir);
+        manager.validateStagingDirectory();
+
+        Path abandonedFile = stagingDir.resolve("upload_abandoned.tmp");
+        Files.writeString(abandonedFile, "abandoned chunk");
+        Files.setLastModifiedTime(abandonedFile, FileTime.from(Instant.now().minus(Duration.ofHours(2))));
+
+        int cleaned = manager.scheduledCleanup();
+        assertThat(cleaned).isEqualTo(1);
+        assertThat(Files.exists(abandonedFile)).isFalse();
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void validateWindowsStagingSecurityRejectsStandingAceForOtherPrincipals() {
+        String processSid = "S-1-5-21-12345-67890-11111-1001";
+        var snap = new MultipartStagingManager.WindowsSecuritySnapshot(
+                processSid, false, true,
+                List.of(
+                        new MultipartStagingManager.WindowsAce(true, 0, WinNT.FILE_ALL_ACCESS, processSid),
+                        new MultipartStagingManager.WindowsAce(true, 0, WinNT.FILE_ALL_ACCESS, "S-1-5-32-544")
+                )
+        );
+
+        assertThatThrownBy(() -> MultipartStagingManager.validateWindowsStagingSecurity(snap, Set.of(processSid)))
+                .isInstanceOf(DocumentStorageUnavailableException.class)
+                .hasMessageContaining("Insecure multipart staging permissions");
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void rejectsStagingRootWithSystemStandingAclEntry() {
+        String processSid = "S-1-5-21-12345-67890-11111-1001";
+        var snap = new MultipartStagingManager.WindowsSecuritySnapshot(
+                processSid, false, true,
+                List.of(
+                        new MultipartStagingManager.WindowsAce(true, 0, WinNT.FILE_ALL_ACCESS, processSid),
+                        new MultipartStagingManager.WindowsAce(true, 0, WinNT.FILE_ALL_ACCESS, "S-1-5-18")
+                )
+        );
+
+        assertThatThrownBy(() -> MultipartStagingManager.validateWindowsStagingSecurity(snap, Set.of(processSid)))
+                .isInstanceOf(DocumentStorageUnavailableException.class)
+                .hasMessageContaining("Insecure multipart staging permissions");
+    }
+
+    @Test
+    void validateAndPinStagingDirectoryTriggersOpportunisticSweep(@TempDir Path tempDir) throws Exception {
+        isolateTempRoot(tempDir);
+        Path stagingDir = tempDir.resolve("opportunistic-staging");
+        MultipartStagingManager.createRestrictedDirectory(stagingDir);
+
+        Path staleUpload = stagingDir.resolve("upload_abandoned.tmp");
+        Files.writeString(staleUpload, "abandoned-staging-data");
+        Files.setLastModifiedTime(staleUpload, FileTime.from(Instant.now().minus(Duration.ofHours(3))));
+
+        MultipartStagingManager manager = new MultipartStagingManager(stagingDir);
+
+        try (var pin = manager.validateAndPinStagingDirectory()) {
+            assertThat(pin).isNotNull();
+        }
+
+        assertThat(Files.exists(staleUpload)).isFalse();
+    }
+
+    @Test
     void readCurrentUidFollowsProcSelfTargetAndHandlesNonDumpableFallback() throws IOException {
         Path procSelf = Path.of("/proc/self");
 
@@ -675,6 +745,51 @@ class MultipartStagingManagerTest {
                     StandardCharsets.UTF_8)).isZero();
         } finally {
             process.destroy();
+        }
+    }
+
+    @Test
+    void validateStagingDirectoryFailsInsideGitWorktreeRegularFile(@TempDir Path tempDir) throws IOException {
+        isolateTempRoot(tempDir);
+        Files.writeString(tempDir.resolve(".git"), "gitdir: ../.git/worktrees/feature\n");
+        Path staging = tempDir.resolve("staging");
+
+        MultipartStagingManager manager = new MultipartStagingManager(staging);
+        assertThatThrownBy(manager::validateStagingDirectory)
+                .isInstanceOf(DocumentStorageUnavailableException.class)
+                .hasMessageContaining("Git checkout");
+    }
+
+    @Test
+    void validateStagingDirectoryFailsWhenTargetIsUnderRegularFile(@TempDir Path tempDir) throws IOException {
+        isolateTempRoot(tempDir);
+        Path regularFile = tempDir.resolve("some-file.txt");
+        Files.writeString(regularFile, "hello");
+
+        MultipartStagingManager manager = new MultipartStagingManager(regularFile.resolve("nested"));
+        assertThatThrownBy(manager::validateStagingDirectory)
+                .isInstanceOf(DocumentStorageUnavailableException.class);
+    }
+
+    @Test
+    void validateStagingDirectoryFailsWhenSymbolicLink(@TempDir Path tempDir) throws IOException {
+        isolateTempRoot(tempDir);
+        Path realDir = tempDir.resolve("real-dir");
+        MultipartStagingManager.createRestrictedDirectory(realDir);
+        Path symlink = tempDir.resolve("staging-link");
+        try {
+            Files.createSymbolicLink(symlink, realDir);
+        } catch (UnsupportedOperationException | FileSystemException | SecurityException e) {
+            Assumptions.assumeTrue(false,
+                    "Skipping symlink test: symbolic link creation not supported or requires elevation: " + e.getMessage());
+            return;
+        }
+
+        MultipartStagingManager manager = new MultipartStagingManager(symlink);
+        var failure = assertThatThrownBy(manager::validateStagingDirectory)
+                .isInstanceOf(DocumentStorageUnavailableException.class);
+        if (!Platform.isWindows()) {
+            failure.hasMessageContaining("not a regular directory");
         }
     }
 }

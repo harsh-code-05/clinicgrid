@@ -3,8 +3,10 @@ package com.harsh.hospitalmanagement.controller;
 import com.harsh.hospitalmanagement.security.WithMvcSecurity;
 import com.harsh.hospitalmanagement.dto.*;
 import com.harsh.hospitalmanagement.entity.*;
+import com.harsh.hospitalmanagement.enums.ApplicationStatus;
 import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.SlotStatus;
+import com.harsh.hospitalmanagement.enums.VerificationStatus;
 import com.harsh.hospitalmanagement.exception.GlobalExceptionHandler;
 import com.harsh.hospitalmanagement.service.*;
 import org.junit.jupiter.api.Test;
@@ -14,14 +16,17 @@ import com.harsh.hospitalmanagement.security.WithLocalUser;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.List;
 
 import static com.harsh.hospitalmanagement.security.WithLocalUser.Factory.account;
+import static org.hamcrest.Matchers.containsString;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -171,5 +176,44 @@ class BackendEnablersControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].id").value(10))
                 .andExpect(jsonPath("$[0].status").value("AVAILABLE"));
+    }
+
+    @Test
+    @WithLocalUser(username = "doctor@test.com", roles = "DOCTOR")
+    void getMyDoctorManagementProfile_shouldReturn200ForDoctor() throws Exception {
+        SpecializationResponse spec = new SpecializationResponse();
+        spec.setId(1L);
+        spec.setName("Cardiology");
+        when(doctorService.getMyManagementProfile(account("doctor@test.com")))
+                .thenReturn(new DoctorManagementProfileResponse(
+                        11L, "Priya", "Rao", "MD", 8, spec,
+                        VerificationStatus.VERIFIED, ApplicationStatus.APPROVED,
+                        9, "Uttar Pradesh", 157, "Kanpur Nagar", new BigDecimal("500.00")));
+
+        mockMvc.perform(get("/api/doctors/me"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", containsString("no-store")))
+                .andExpect(jsonPath("$.id").value(11))
+                .andExpect(jsonPath("$.verificationStatus").value("VERIFIED"))
+                .andExpect(jsonPath("$.practiceStateCode").value(9))
+                .andExpect(jsonPath("$.practiceDistrictCode").value(157))
+                .andExpect(jsonPath("$.videoConsultationFee").value(500.00));
+    }
+
+    @Test
+    void getMyDoctorManagementProfile_shouldRejectUnauthenticatedAndNonDoctors() throws Exception {
+        mockMvc.perform(get("/api/doctors/me")).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    @WithLocalUser(username = "patient@test.com", roles = "PATIENT")
+    void getMyDoctorManagementProfile_shouldRejectPatientRole() throws Exception {
+        mockMvc.perform(get("/api/doctors/me")).andExpect(status().isForbidden());
+    }
+
+    @Test
+    @WithLocalUser(username = "admin@test.com", roles = "ADMIN")
+    void getMyDoctorManagementProfile_shouldRejectAdminRole() throws Exception {
+        mockMvc.perform(get("/api/doctors/me")).andExpect(status().isForbidden());
     }
 }
