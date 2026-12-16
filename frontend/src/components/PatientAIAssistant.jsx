@@ -11,6 +11,7 @@ function timestamp(value) {
 const assistedPrefix = 'Groq • ClinicGrid\n';
 
 function renderSourceBadge(source, content) {
+  if (source === 'DOCTOR_DIRECTORY') return <span className="assistant-source-badge assistant-source-faq">Doctor directory</span>;
   if (source === 'GROQ_LLM') {
     return <span className="assistant-source-badge assistant-source-cloudflare">Groq AI</span>;
   }
