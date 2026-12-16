@@ -23,8 +23,8 @@ class PortalAssistant {
     }
 
     AiResponse reply(String input, String appointments) {
-        String text = input.toLowerCase(Locale.ROOT);
-        int lang = PortalPlan.language(text);
+        String text = normalize(input);
+        int lang = PortalPlan.language(input);
         String local = faq.answer(input);
         if (local.equals(FaqChatbot.EMERGENCY_RESPONSE))
             return new AiResponse(local, AiResponseSource.EMERGENCY_ESCALATION);
@@ -32,6 +32,15 @@ class PortalAssistant {
             return guide(faq.answer("medicine"));
         if (text.matches("(?s).*(reschedul|rebook|move appointment|change appointment).*"))
             return guide(faq.answer("reschedule appointment"));
+        if (text.matches("(?U)(?:i am|i'm|my name is|mera naam|मेरा नाम) [\\p{L}\\p{M}]+(?: hai| है)?") && !text.matches("i am (sick|ill|unwell|hurt|dizzy|pregnant|bleeding|depressed|anxious|tired|dying)"))
+            return guide(List.of("Nice to meet you! How can I help you today?",
+                    "Aapse milkar achha laga! Kaise madad karun?", "आपसे मिलकर अच्छा लगा! कैसे मदद करूँ?").get(lang));
+        if (text.matches("(?Us).*(?:can you|could you|please|mere liye|मेरे लिए).*\\b(?:schedule|book|बुक)\\b.*")
+                && !text.contains("cancel"))
+            return guide(List.of("I can guide you, but I can't book on your behalf.",
+                    "Main steps bata sakta hoon. Booking aapko khud confirm karni hogi.",
+                    "मैं तरीका बता सकता हूँ। बुकिंग आपको खुद कन्फर्म करनी होगी।").get(lang)
+                    + "\n" + PortalPlan.render(List.of(PortalPlan.Step.BOOK), lang));
         var topics = PortalPlan.topics(text);
         if (!topics.contains(PortalPlan.Step.CANCEL) && text.matches("(?s).*(join|connect).*video.*|.*video.*(join|connect).*"))
             topics = List.of(PortalPlan.Step.VIDEO);
@@ -51,6 +60,23 @@ class PortalAssistant {
 
     private static AiResponse guide(String answer) {
         return new AiResponse(answer, AiResponseSource.FAQ_FALLBACK);
+    }
+
+    static final String DIRECTORY = "ClinicGrid directory\n";
+    private static final Pattern LEADING_CITY = Pattern.compile(
+        "(?U)^(?:(?:show me|find|search|mujhe|in) )?([\\p{L}\\p{M}]+(?: [\\p{L}\\p{M}]+){0,3}?) (?:mein |me |में |ke )?(?:best |top )?([a-z]+ologists?)\\b(.*)$");
+
+    static String normalize(String input) {
+        String q = clean(input).replaceAll("\\s+", " ")
+                .replaceAll("(?U)\\b([a-z]{3,}ologis)\\b", "$1t")
+                .replaceAll("(?U)\\b(?:heart specialist|heart doctor|कार्डियोलॉजिस्ट|हृदय रोग विशेषज्ञ)\\b", "cardiologist")
+                .replaceAll("(?U)\\b(?:skin specialist|skin doctor|त्वचा विशेषज्ञ)\\b", "dermatologist")
+                .replaceAll("(?U)\\b(?:डॉक्टर|चाहिए|दिखाओ)\\b", "doctor");
+        var m = LEADING_CITY.matcher(q);
+        if (m.matches() && !CITY.matcher(q).find()
+                && !m.group(1).matches(".*\\b(show|me|find|search|doctor|want|need|a|the|an|top|best|good|any|video|please|near|available|local|consult|see|book|my|is|for|looking|chahiye|mujhe)\\b.*"))
+            return m.group(2) + m.group(3) + (q.contains("best ") ? " best" : "") + " in " + m.group(1);
+        return q;
     }
 
     private static final Pattern CITY = Pattern.compile(
@@ -74,7 +100,7 @@ class PortalAssistant {
         int i = 0;
         while (i < newestFirst.size() && followUp(newestFirst.get(i))) i++;
         if (i == newestFirst.size()) return input;
-        String base = clean(newestFirst.get(i));
+        String base = normalize(newestFirst.get(i));
         for (int j = i - 1; j >= -1; j--) {
             String q = clean(j < 0 ? input : newestFirst.get(j));
             if (q.contains("video") || q.contains("वीडियो")) base = "video " + base;
@@ -115,7 +141,7 @@ class PortalAssistant {
                     .limit(3).map(d -> d.displayName()).collect(Collectors.joining(", "));
                 String scope = city == null ? List.of("All locations", "Sabhi locations", "सभी स्थान").get(lang)
                     : Character.toUpperCase(city.charAt(0)) + city.substring(1);
-                String header = scope + " · " + spec.getName() + (mode == null ? "" : " · Video") + "\n";
+                String header = DIRECTORY + scope + " · " + spec.getName() + (mode == null ? "" : " · Video") + "\n";
                 if (names.isBlank()) return header + List.of(
                     "I couldn't find a matching doctor on ClinicGrid. Try another city or check the specialty in Book Appointment.",
                     "ClinicGrid par matching doctor nahi mila. Dusri city try karein ya Book Appointment mein specialty check karein.",
@@ -124,7 +150,7 @@ class PortalAssistant {
                     ? List.of("I can't rank doctors by quality. Here are matching doctors.",
                         "Main doctors ki ranking nahi kar sakta. Ye matching doctors hain.",
                         "मैं डॉक्टरों की रैंकिंग नहीं कर सकता। ये खोज के परिणाम हैं।").get(lang) + "\n" : "";
-                return ranking + header + names
+                return header + ranking + names
                     + "\n" + PortalPlan.render(List.of(PortalPlan.Step.SLOTS), lang);
             }
         } catch (RuntimeException unavailable) {

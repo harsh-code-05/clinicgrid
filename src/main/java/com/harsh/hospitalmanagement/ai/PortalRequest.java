@@ -31,13 +31,13 @@ record PortalRequest(Kind kind, int language, List<PortalPlan.Step> topics) {
             case LOGIN -> "Explain signing in with email and password or Sign in with Google. Never ask for credentials.";
             case BILLING -> "Guide the patient to the My Bills tab. You cannot access bill details.";
             case GUIDE -> "Explain the requested task using these confirmed instructions only: " + PortalPlan.render(topics, 0);
-            case CLARIFY -> "The request was unclear. Ask one brief clarifying question offering doctor search, appointment help or video calls.";
+            case CLARIFY -> "Explain briefly that you only handle ClinicGrid portal questions. Invite a portal question. Do not assume a booking request or give steps.";
         };
         return "Reply in " + List.of("English", "conversational Hinglish in Latin letters", "Hindi in Devanagari").get(language) + ". " + task;
     }
 
     static String checked(String answer) {
         return answer == null || answer.isBlank() || answer.length() > 1600 || UNSAFE.matcher(answer).find()
-            ? "" : answer.strip();
+            ? "" : answer.strip().replace("**", "");
     }
 }

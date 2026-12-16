@@ -39,6 +39,11 @@ public final class AssistantDtos {
 
         static Message of(AiChatMessage message) {
             String src = message.getSource() != null ? message.getSource().name() : null;
+            if (message.getRole() == AiChatMessage.Role.ASSISTANT
+                    && message.getSource() == AiResponseSource.FAQ_FALLBACK
+                    && message.getContent().startsWith(PortalAssistant.DIRECTORY))
+                return new Message(message.getId(), message.getRequestId(), message.getRole(),
+                        message.getContent().substring(PortalAssistant.DIRECTORY.length()), "DOCTOR_DIRECTORY", message.getCreatedAt());
             // Decode only server-authored assistant messages, including idempotent replays.
             if (message.getRole() == AiChatMessage.Role.ASSISTANT
                     && message.getSource() == AiResponseSource.FAQ_FALLBACK

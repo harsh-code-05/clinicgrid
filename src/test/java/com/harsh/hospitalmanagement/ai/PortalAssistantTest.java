@@ -13,6 +13,16 @@ class PortalAssistantTest {
     private final GroqPlanner groq = mock(GroqPlanner.class);
     private final PortalAssistant assistant = new PortalAssistant(groq, null, null, new FaqChatbot());
 
+    @Test void videoQueries() {
+        assertEquals("cardiologist doctor in kanpur nagar", PortalAssistant.normalize("Kanpur Nagar Cardiologist doctor"));
+        assertEquals("show me the best cardiologist doctor in mumbai", PortalAssistant.normalize("show me the best cardiologis doctor in Mumbai"));
+        assertEquals("cardiologist in pune", PortalAssistant.resolve("in Pune?", List.of("Kanpur Nagar cardiologist")));
+        assertEquals("cardiologist in kanpur", PortalAssistant.normalize("Kanpur mein cardiologist"));
+        assertTrue(assistant.reply("I am Harsh", null).content().contains("Nice to meet"));
+        assertTrue(assistant.reply("Can you schedule doctor appointment?", null).content().contains("can't book"));
+        verifyNoInteractions(groq);
+    }
+
     @Test void explicitGreetingUsesHello() {
         assistant.reply("greet me", null);
         verify(groq).respond(new PortalRequest(PortalRequest.Kind.HELLO, 0, List.of()));
