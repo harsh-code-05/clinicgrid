@@ -57,6 +57,6 @@ public class AiChatMessage {
         this.requestId = requestId;
         this.includeAppointments = includeAppointments;
         this.source = source != null ? source : (role == Role.USER ? AiResponseSource.USER : AiResponseSource.FAQ_FALLBACK);
-        this.createdAt = LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        this.createdAt = LocalDateTime.now(java.time.ZoneOffset.UTC).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
     }
 }

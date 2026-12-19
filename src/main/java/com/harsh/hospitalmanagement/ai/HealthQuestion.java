@@ -50,7 +50,28 @@ final class HealthQuestion {
         return "";
     }
 
+    // Local definitions adapted from NIH/NIDDK, What Is Diabetes?
+    // https://www.niddk.nih.gov/health-information/diabetes/overview/what-is-diabetes
+    static String definition(String safe, int lang) {
+        String answer = switch (safe) {
+            case "diabetes", "what is diabetes", "diabetes kya hai", "madhumeh kya hai",
+                 "डायबिटीज क्या है", "मधुमेह क्या है" -> List.of(
+                "Diabetes is a condition in which blood glucose stays too high. This can happen when the body makes too little insulin or cannot use it effectively.",
+                "Diabetes mein khoon mein glucose (sugar) ka level zyada rehta hai. Aisa tab ho sakta hai jab body kam insulin banati hai ya insulin ka sahi istemal nahi kar paati.",
+                "मधुमेह में खून में ग्लूकोज़ का स्तर ज़्यादा रहता है। ऐसा तब हो सकता है जब शरीर पर्याप्त इंसुलिन नहीं बनाता या उसका सही इस्तेमाल नहीं कर पाता।").get(lang);
+            case "insulin", "what is insulin", "insulin kya hai", "इंसुलिन क्या है" -> List.of(
+                "Insulin is a hormone made by the pancreas. It helps glucose move from the blood into cells for energy.",
+                "Insulin ek hormone hai jo pancreas banata hai. Ye khoon se glucose ko cells tak pahunchane mein madad karta hai, jisse unhe energy milti hai.",
+                "इंसुलिन अग्न्याशय में बनने वाला हार्मोन है। यह खून से ग्लूकोज़ को कोशिकाओं में पहुँचाने में मदद करता है ताकि उन्हें ऊर्जा मिले।").get(lang);
+            default -> "";
+        };
+        return answer.isEmpty() ? "" : answer + "\n\nClinicGrid · NIH/NIDDK · What Is Diabetes?";
+    }
+
     static String checked(String answer) {
-        return answer == null || UNSAFE.matcher(answer).find() ? "" : PortalRequest.checked(answer);
+        if (answer == null) return "";
+        // Exempt diabetes type labels only. Keep the original text for all other checks.
+        String scan = answer.replaceAll("(?iU)\\b(?:type|टाइप)[ -]?[12](?![\\p{L}\\p{N}./%-])", "type");
+        return UNSAFE.matcher(scan).find() ? "" : PortalRequest.checked(answer);
     }
 }
