@@ -3,9 +3,16 @@ import assistant, { mergeMessages, messageRequest } from '../api/aiAssistantServ
 import { mutationErrorMessage } from '../api/responseValidation.js';
 import './PatientAIAssistant.css';
 
+const chatClock = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true,
+});
+
 function timestamp(value) {
-  const date = new Date(value);
-  return Number.isNaN(date.valueOf()) ? '' : date.toLocaleString();
+  // Older ClinicGrid chat responses carry UTC wall time without an offset.
+  const legacy = /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?$/.test(value);
+  const date = new Date(legacy ? value + 'Z' : value);
+  return Number.isNaN(date.valueOf()) ? '' : chatClock.format(date) + ' IST';
 }
 
 function messageBody(message) {

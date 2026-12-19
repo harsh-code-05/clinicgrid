@@ -236,3 +236,14 @@ test('directory responses render slot details from the server source', async () 
   assert.match(text(slots), /12:00 VIDEO/);
   await view.unmount();
 });
+
+test('both legacy and offset-aware chat times roll over to the next day in India', async () => {
+  const view = await setup();
+  const variants = ['2026-12-19T19:49:39.000000', '2026-12-19T19:49:39Z', '2026-12-20T01:19:39+05:30'];
+  await view.settle(0, variants.map((createdAt, id) => ({ ...messages[0], id, createdAt })));
+  const times = nodes(view.render()).filter(node => node.type === 'time').map(text);
+  assert.match(times[0], /05 Nov 2026.*05:30:00 pm IST/i);
+  assert.equal(times.length, 5);
+  for (const time of times.slice(2)) assert.match(time, /20 Dec 2026.*01:19:39 am IST/i);
+  await view.unmount();
+});
