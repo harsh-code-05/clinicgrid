@@ -8,7 +8,18 @@ function timestamp(value) {
   return Number.isNaN(date.valueOf()) ? '' : date.toLocaleString();
 }
 
-const assistedPrefix = 'Groq • ClinicGrid\n';
+function messageBody(message) {
+  if (message.role !== 'ASSISTANT') return message.content;
+  const body = message.content.replace(/^Groq(?: AI)? • ClinicGrid\n/, '');
+  if (message.source !== 'DOCTOR_DIRECTORY') return body;
+  const [specialty, ...lines] = body.split('\n');
+  return <span className="assistant-directory">
+    <strong>{specialty}</strong>
+    {lines.filter(Boolean).map((line, index) => (
+      <span key={index} className={/^\d{4}-\d{2}-\d{2}/.test(line) ? 'assistant-slots' : ''}>{line}</span>
+    ))}
+  </span>;
+}
 
 function renderSourceBadge(source) {
   if (source === 'EMERGENCY_ESCALATION') {
@@ -22,6 +33,8 @@ export default function PatientAIAssistant() {
   const [selected, setSelected] = useState(null);
   const [messages, setMessages] = useState([]);
   const [draft, setDraft] = useState('');
+  const [allowEducation, setAllowEducation] = useState(false);
+  const [includeBills, setIncludeBills] = useState(false);
   const [includeAppointments, setIncludeAppointments] = useState(false);
   const [loadingSessions, setLoadingSessions] = useState(true);
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -44,6 +57,9 @@ export default function PatientAIAssistant() {
     active.current = id;
     generation.current++;
     pending.current = null;
+    setIncludeAppointments(false);
+    setIncludeBills(false);
+    setAllowEducation(false);
     setSelected(id);
     setMessages([]);
     setDraft('');
@@ -143,8 +159,11 @@ export default function PatientAIAssistant() {
     setError('');
     const id = selected;
     try {
-      const baseReq = messageRequest(pending.current, draft);
-      const request = { ...baseReq, includeAppointments };
+      const prev = pending.current;
+      const retry = prev && prev.includeAppointments === includeAppointments
+        && prev.includeBills === includeBills && prev.allowEducation === allowEducation;
+      const baseReq = messageRequest(retry ? prev : null, draft);
+      const request = { ...baseReq, includeAppointments, includeBills, allowEducation };
       pending.current = request;
       const turn = await assistant.send(id, request);
       if (mounted.current && active.current === id) {
@@ -229,18 +248,28 @@ export default function PatientAIAssistant() {
       </aside>
       <div className="assistant-conversation">
         <header>
-          <div><h2>Patient AI Assistant</h2><p>Ask in English, Hindi or Hinglish. Groq uses topic tags to write replies.</p></div>
+          <div><h2>Patient AI Assistant</h2><p>Ask in English, Hindi or Hinglish. Groq may receive portal topics and specialty terms for search.</p></div>
           {selected !== null && <button type="button" disabled={busy} onClick={deleteConversation}>Delete chat</button>}
         </header>
         <div className="assistant-safety-banner" role="note">
-          <strong>Medical Disclaimer:</strong> Portal guidance only. Not a medical diagnosis or prescription. In an emergency, immediately call local emergency services or visit the nearest ER.
+          <strong>Medical Disclaimer:</strong> General education and portal help only. No diagnosis or prescriptions. In an emergency, immediately call local emergency services or visit the nearest ER.
         </div>
         <div className="assistant-messages" aria-label="Messages" aria-busy={loadingMessages || busy}>
           {hasEarlier && <button type="button" disabled={loadingMessages || busy} onClick={loadEarlier}>Load earlier messages</button>}
           {loadingMessages && <p role="status">Loading messages…</p>}
           {!loadingMessages && !historyFailed && messages.length === 0 && <div className="assistant-empty">
             <h3>{selected === null ? 'Start a conversation' : 'How can I help?'}</h3>
-            <p>{selected === null ? 'Choose New chat to begin.' : 'Try “Find a cardiologist”, “Video appointment kaise book karu?” or “मेरी अपॉइंटमेंट कब है?”'}</p>
+            {selected === null ? <p>Choose New chat to begin.</p> : <>
+              <p>Choose a question to edit before sending.</p>
+              <div className="assistant-suggestions">
+                {['Find a cardiologist in Kanpur tomorrow', 'Video appointment kaise book karu?',
+                  'मेरी अपॉइंटमेंट कब है?', 'Show my bills', 'Diabetes kya hai?'].map(question =>
+                  <button type="button" key={question} disabled={busy} onClick={() => {
+                    setDraft(question);
+                    document.getElementById('assistant-message')?.focus();
+                  }}>{question}</button>)}
+              </div>
+            </>}
           </div>}
           {messages.map((message) => (
             <article key={message.id} className={`assistant-message assistant-message-${message.role.toLowerCase()}`}>
@@ -248,11 +277,11 @@ export default function PatientAIAssistant() {
                 <strong>{message.role === 'USER' ? 'You' : 'Assistant'}</strong>
                 {message.role === 'ASSISTANT' && renderSourceBadge(message.source)}
               </div>
-              <p style={{ whiteSpace: 'pre-line' }}>{message.role === 'ASSISTANT' && message.source === 'FAQ_FALLBACK' && message.content?.startsWith(assistedPrefix) ? message.content.slice(assistedPrefix.length) : message.content}</p>
+              <p>{messageBody(message)}</p>
               <time dateTime={message.createdAt}>{timestamp(message.createdAt)}</time>
             </article>
           ))}
-          {busy && <p role="status" className="assistant-typing">Working on your request…</p>}
+          {busy && <p role="status" className="assistant-typing"><span aria-hidden="true">● ● ●</span> Working on your request…</p>}
           <div ref={bottom} />
         </div>
         {error && <p role="alert" className="assistant-error">{error}</p>}
@@ -261,7 +290,7 @@ export default function PatientAIAssistant() {
         <form onSubmit={send} className="assistant-composer">
           <label htmlFor="assistant-message">Your message</label>
           <textarea id="assistant-message" value={draft} maxLength={2000}
-            disabled={busy || selected === null || loadingMessages || historyFailed} placeholder="Ask about doctors or appointments"
+            disabled={busy || selected === null || loadingMessages || historyFailed} placeholder="Ask about doctors, appointments or a health topic"
             onChange={(event) => { setDraft(event.target.value); }}
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -280,7 +309,17 @@ export default function PatientAIAssistant() {
                 />
                 <span>Include appointment summary when requested</span>
               </label>
-              <small>Up to 2,000 characters. Avoid personal details and medical records. Enter sends · Shift + Enter adds a line.</small>
+              <label className="assistant-opt-in-label">
+                <input type="checkbox" checked={includeBills} disabled={busy || selected === null || loadingMessages}
+                  onChange={e => setIncludeBills(e.target.checked)} />
+                Show my last three bills when requested
+              </label>
+              <label className="assistant-opt-in-label">
+                <input type="checkbox" checked={allowEducation} disabled={busy || selected === null || loadingMessages}
+                  onChange={e => setAllowEducation(e.target.checked)} />
+                Allow Groq to receive filtered health questions and a recent topic for follow-ups
+              </label>
+              <small>Replies are saved in this chat. Up to 2,000 characters. Avoid personal details and medical records. Enter sends · Shift + Enter adds a line.</small>
             </div>
             <button className="assistant-primary" type="submit" disabled={busy || loadingMessages || historyFailed || selected === null || !draft.trim()}>Send</button>
           </div>

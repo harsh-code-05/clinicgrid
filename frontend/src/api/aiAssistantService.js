@@ -26,7 +26,9 @@ export function createAssistantService(client) {
       const payload = {
         requestId: request.requestId,
         content: request.content,
-        includeAppointments: Boolean(request.includeAppointments)
+        includeAppointments: Boolean(request.includeAppointments),
+        ...(request.includeBills === true && { includeBills: true }),
+        ...(request.allowEducation === true && { allowEducation: true }),
       };
       const data = requireJsonResponse(await client.post(`${root}/${id}/messages`, payload, { timeout: 20000 }),
         (value) => Array.isArray(value?.messages) && value.messages.length === 2

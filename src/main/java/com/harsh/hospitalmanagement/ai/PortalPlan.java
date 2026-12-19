@@ -62,7 +62,7 @@ final class PortalPlan {
 
     static int language(String text) {
         if (text.matches("(?s).*\\p{IsDevanagari}.*")) return 2;
-        return text.toLowerCase(Locale.ROOT).matches("(?s).*\\b(kaise|karu|kru|kare|karna|krna|hai|chahiye|mujhe|dikhao|kab|meri|mera|kya|mein|kro|batao|btao)\\b.*") ? 1 : 0;
+        return text.toLowerCase(Locale.ROOT).matches("(?s).*\\b(iske|iska|iski|lakshan|bukhar|mere|kaise|karu|kru|kare|karna|krna|hai|chahiye|mujhe|dikhao|kab|meri|mera|kya|mein|kro|batao|btao)\\b.*") ? 1 : 0;
     }
 
     static List<Step> validate(String response, List<Step> allowed) {

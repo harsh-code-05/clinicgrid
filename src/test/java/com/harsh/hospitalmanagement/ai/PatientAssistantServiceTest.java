@@ -45,6 +45,8 @@ import static org.mockito.Mockito.*;
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class PatientAssistantServiceTest {
+    @org.springframework.test.context.bean.override.mockito.MockitoBean private AssistantReads reads;
+    @org.springframework.test.context.bean.override.mockito.MockitoBean private GroqPlanner groq;
     @Autowired PatientAssistantService service;
     @Autowired AiChatSessionRepository sessions;
     @Autowired AiChatMessageRepository messages;
@@ -90,6 +92,25 @@ class PatientAssistantServiceTest {
 
     private AssistantDtos.Session session(LocalAccount who) {
         return service.create(who, new AssistantDtos.CreateSession(null));
+    }
+
+    @Test
+    void healthOptInAndBillingStayScopedToTheOwnedChat() {
+        when(aiEngine.isGroqEnabled()).thenReturn(true);
+        var who = patient();
+        var chat = session(who);
+        service.send(who, chat.id(), request("What is diabetes?"));
+        verifyNoInteractions(groq, reads);
+        when(groq.educate(anyString(), anyInt())).thenReturn("General education");
+        var follow = new AssistantDtos.SendMessage(UUID.randomUUID(), "Iske symptoms?", false, false, true);
+        service.send(who, chat.id(), follow);
+        verify(groq).educate("diabetes — iske symptoms", 1);
+        when(reads.bills(who.id(), 0)).thenReturn("Recent bills");
+        var bill = new AssistantDtos.SendMessage(UUID.randomUUID(), "Show my bills", false, true, true);
+        var result = service.send(who, chat.id(), bill);
+        assertThat(result.messages().getLast().content()).isEqualTo("Recent bills");
+        verify(reads).bills(who.id(), 0);
+        verifyNoMoreInteractions(groq);
     }
 
     @Test

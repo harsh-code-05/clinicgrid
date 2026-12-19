@@ -16,7 +16,16 @@ public final class AssistantDtos {
     public record SendMessage(
             @NotNull UUID requestId,
             @NotBlank @Size(max = 2000) String content,
-            Boolean includeAppointments) {
+            Boolean includeAppointments, Boolean includeBills, Boolean allowEducation) {
+        public SendMessage {
+            includeBills = Boolean.TRUE.equals(includeBills);
+            allowEducation = Boolean.TRUE.equals(allowEducation);
+        }
+
+        public SendMessage(UUID requestId, String content, Boolean includeAppointments) {
+            this(requestId, content, includeAppointments, false, false);
+        }
+
         public SendMessage(UUID requestId, String content) {
             this(requestId, content, false);
         }

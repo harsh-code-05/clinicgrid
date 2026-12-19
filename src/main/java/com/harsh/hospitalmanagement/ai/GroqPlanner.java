@@ -39,21 +39,40 @@ class GroqPlanner {
 
     // Fixed server-authored context only. No chat strings or directory results accepted.
     String respond(PortalRequest requestData) {
-        if (key.isBlank() || !capacity.tryAcquire()) return "";
-        try {
-            var payload = Map.of(
-                "model", "openai/gpt-oss-20b", "reasoning_effort", "low",
-                "max_completion_tokens", 850, "temperature", 0.35,
-                "messages", List.of(
-                    Map.of("role", "system", "content", """
+        return complete("""
                       You are ClinicGrid's AI assistant for the Patient Portal. Talk directly to the patient.
-                      Write a natural reply in the requested language, under 90 words, plain text.
+                      Write a natural reply in the requested language, using as much detail as needed, plain text.
                       Use only the supplied guide. Keep UI button names unchanged. Never mention internal tags.
                       Never offer medical advice, name a provider, invent fees, report personal records,
                       claim an action was completed, or request personal information. No URLs.
                       You can explain how to use the portal but cannot perform bookings or cancellations.
-                      """),
-                    Map.of("role", "user", "content", requestData.instructions())));
+                      """, requestData.instructions());
+    }
+
+    String educate(String safeQuestion, int language) {
+        String system = PatientAiEngine.SYSTEM_PROMPT + """
+            Answer only the general educational question. Use plain text, no links, statistics,
+            numbers, medications, treatment instructions, personal conclusions or record details.
+            Explain simply. Adjust detail to the question. If uncertain, refer to a clinician.
+            Reply in """ + " " + List.of("English", "natural Hinglish in Latin script", "Hindi in Devanagari").get(language);
+        return HealthQuestion.checked(complete(system, safeQuestion));
+    }
+
+    // The caller supplies a controlled specialty phrase, never a patient message or city.
+    String specialty(String phrase) {
+        return complete("Translate this specialty phrase to exactly one lowercase directory label: "
+                + "ophthalmology, pediatrics, neurology, nephrology, pulmonology, gastroenterology, "
+                + "endocrinology, gynecology, orthopedics. If unsure return unknown.", phrase);
+    }
+
+    private String complete(String system, String question) {
+        if (key.isBlank() || !capacity.tryAcquire()) return "";
+        try {
+            var payload = Map.of(
+                "model", "openai/gpt-oss-20b", "reasoning_effort", "low",
+                "max_completion_tokens", 1100, "temperature", 0.2,
+                "messages", List.of(Map.of("role", "system", "content", system),
+                                    Map.of("role", "user", "content", question)));
             var request = HttpRequest.newBuilder(URI.create("https://api.groq.com/openai/v1/chat/completions"))
                 .timeout(Duration.ofSeconds(8)).header("Content-Type", "application/json")
                 .header("Authorization", "Bearer " + key)

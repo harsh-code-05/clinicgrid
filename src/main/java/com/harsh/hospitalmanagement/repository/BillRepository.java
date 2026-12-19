@@ -27,6 +27,8 @@ public interface BillRepository extends JpaRepository<Bill, Long> {
     @Query("SELECT b FROM Bill b WHERE b.id = :id")
     Optional<Bill> findByIdForUpdate(@Param("id") Long id);
 
+    List<Bill> findTop3ByPatient_User_IdOrderByIssuedAtDescIdDesc(Long patientUserId);
+
     List<Bill> findByPatient_User_IdOrderByIssuedAtDesc(Long patientUserId);
 
     List<Bill> findByPatient_IdOrderByIssuedAtDesc(Long patientId);
