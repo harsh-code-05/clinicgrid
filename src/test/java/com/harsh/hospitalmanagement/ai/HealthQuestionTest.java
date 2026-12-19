@@ -6,6 +6,10 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class HealthQuestionTest {
     @Test void educationUsesOnlySafeQuestionsAndTopic() {
+        assertEquals("blood sugar kaise badhta hai", HealthQuestion.resolve("sugar kaise badhta hai", List.of()));
+        assertEquals("what is diabetes", HealthQuestion.resolve("what is diabeties", List.of()));
+        assertEquals("what is insulin", HealthQuestion.resolve("what is insulin ?", List.of()));
+        assertEquals("", HealthQuestion.resolve("what is my insulin dose?", List.of()));
         assertEquals("diabetes kya hai", HealthQuestion.resolve("Diabetes kya hai?", List.of()));
         assertEquals("बुखार क्या है", HealthQuestion.resolve("बुखार क्या है?", List.of()));
         assertEquals("diabetes — iske symptoms", HealthQuestion.resolve("Iske symptoms?", List.of("What is diabetes?")));

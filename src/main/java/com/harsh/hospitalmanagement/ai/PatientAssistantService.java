@@ -183,6 +183,24 @@ public class PatientAssistantService {
     }
 
     private AiResponse answer(Long userId, Long sessionId, String content, AssistantDtos.SendMessage request) {
+        String q = content.toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", " ");
+        int language = PortalPlan.language(content);
+        if (q.matches("(?U).*\\b(email|e-mail|ईमेल)\\b.*")
+                && q.matches(".*(registered|my email|meri email|mera email|मेरी ईमेल).*")) {
+            return localReply(List.of("Your registered email appears at the top of your Patient Dashboard.",
+                    "Aapki registered email Patient Dashboard ke top par dikhti hai.",
+                    "आपका ईमेल Patient Dashboard में सबसे ऊपर दिखता है।").get(language));
+        }
+        if (q.matches(".*(appointments?|bookings?|अपॉइंटमेंट).*")
+                && q.matches(".*(abhi tak|kar chuk[ai]|kr chuk[ai]|kis doctor se|so far|have i booked|did i book|"
+                    + "how many .*booked|total appointments|अब तक|किस डॉक्टर से).*")) {
+            if (!request.optInAppointments()) {
+                return localReply(List.of("Select 'Include appointment summary when requested' and ask again to see your booking count and doctors.",
+                        "Apni bookings ka count aur doctors dekhne ke liye 'Include appointment summary when requested' select karke phir se poochhein.",
+                        "बुकिंग की संख्या और डॉक्टर देखने के लिए 'Include appointment summary when requested' चुनकर फिर पूछें।").get(language));
+            }
+            return localReply(bookingHistory(userId, language));
+        }
         boolean portal = aiEngine.isGroqEnabled();
         if (Boolean.TRUE.equals(request.includeBills()) && AssistantReads.billQuestion(content)) {
             return new AiResponse(reads.bills(userId, PortalPlan.language(content)), AiResponseSource.FAQ_FALLBACK);
@@ -220,6 +238,34 @@ public class PatientAssistantService {
             return new AiResponse(context, AiResponseSource.FAQ_FALLBACK);
         }
         return aiEngine.generateResponse(prompt, context);
+    }
+
+    private static AiResponse localReply(String text) {
+        return new AiResponse(text, AiResponseSource.FAQ_FALLBACK);
+    }
+
+    private String bookingHistory(Long userId, int language) {
+        var rows = appointmentRepository.findByPatient_User_IdOrderByCreatedAtDesc(userId);
+        String title = List.of("Total bookings (all statuses)", "Total bookings (sabhi status mila kar)",
+                "कुल बुकिंग (सभी स्थितियाँ)").get(language);
+        StringBuilder result = new StringBuilder(title).append(": ").append(rows.size());
+        record DoctorKey(Long id, String name) {}
+        var counts = new java.util.LinkedHashMap<DoctorKey, Integer>();
+        for (var row : rows) {
+            var doctor = row.getDoctor();
+            String name = doctor == null ? "" : ((doctor.getFirstName() == null ? "" : doctor.getFirstName())
+                    + " " + (doctor.getLastName() == null ? "" : doctor.getLastName())).strip();
+            var key = new DoctorKey(doctor == null ? null : doctor.getId(), name.isBlank() ? "Doctor unavailable" : name);
+            counts.merge(key, 1, Integer::sum);
+        }
+        for (var entry : counts.entrySet()) {
+            if (result.length() + entry.getKey().name().length() > 7400) {
+                result.append("\n… My Appointments");
+                break;
+            }
+            result.append("\n").append(entry.getKey().name()).append(" · ").append(entry.getValue());
+        }
+        return result.toString();
     }
 
     private String buildSanitizedAppointmentSummary(Long userId) {

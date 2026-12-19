@@ -95,6 +95,31 @@ class PatientAssistantServiceTest {
     }
 
     @Test
+    void pastBookingsAndProfileQuestionsStayLocal() {
+        var who = patient();
+        var chat = session(who);
+        String q = "mai abhi tak kitni appointment book kar chuka hu or kis doctor se ?";
+        assertThat(service.send(who, chat.id(), request(q)).messages().getLast().content())
+                .contains("Include appointment summary");
+        verifyNoInteractions(appointmentRepository);
+        var doctor = new Doctor();
+        doctor.setFirstName("Example");
+        var row = new Appointment();
+        row.setDoctor(doctor);
+        when(appointmentRepository.findByPatient_User_IdOrderByCreatedAtDesc(who.id()))
+                .thenReturn(java.util.List.of(row, row, row, row));
+        var consent = new AssistantDtos.SendMessage(UUID.randomUUID(), q, true);
+        assertThat(service.send(who, chat.id(), consent).messages().getLast().content())
+                .contains("Total bookings", ": 4", "Example · 4");
+        for (String question : java.util.List.of("meri registered email id kya hai is platform par",
+                "what is my registered on my email")) {
+            assertThat(service.send(who, chat.id(), request(question)).messages().getLast().content())
+                    .contains("Patient Dashboard").doesNotContain(who.email());
+        }
+        verifyNoInteractions(groq, aiEngine);
+    }
+
+    @Test
     void healthOptInAndBillingStayScopedToTheOwnedChat() {
         when(aiEngine.isGroqEnabled()).thenReturn(true);
         var who = patient();
