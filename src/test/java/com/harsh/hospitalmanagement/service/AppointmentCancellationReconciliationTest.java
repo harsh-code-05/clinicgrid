@@ -44,7 +44,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @DataJpaTest(properties = "spring.jpa.hibernate.ddl-auto=create-drop", showSql = false)
 @AutoConfigureTestDatabase(connection = EmbeddedDatabaseConnection.H2,
         replace = AutoConfigureTestDatabase.Replace.ANY)
-@Import({DoctorAvailabilityService.class, AppointmentSlotService.class, AppointmentService.class})
+@Import({DoctorAvailabilityService.class, AppointmentSlotService.class, AppointmentService.class, BillService.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class AppointmentCancellationReconciliationTest {

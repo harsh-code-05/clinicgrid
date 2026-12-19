@@ -20,6 +20,7 @@ import com.harsh.hospitalmanagement.security.LocalAccount;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -121,6 +122,26 @@ public class BillService {
         if (fee == null && appointment.getDoctor() != null && appointment.getDoctor().getVideoConsultationFee() != null) {
             fee = appointment.getDoctor().getVideoConsultationFee();
         }
+        return toBillResponse(issueConsultationBill(appointment, fee, actor, role));
+    }
+
+    // AppointmentService has authorized the assigned doctor and holds the appointment
+    // lock until commit. Manual generation rechecks this same row after acquiring it.
+    @Transactional(propagation = Propagation.MANDATORY)
+    boolean billCompletedVisit(Appointment appointment, LocalAccount actor, String role) {
+        if (appointment.getStatus() != AppointmentStatus.COMPLETED) {
+            throw new IllegalStateException("Billing requires a completed appointment");
+        }
+        if (billRepository.existsByAppointment_Id(appointment.getId())) return true;
+        // Legacy visits without a price snapshot need manual review. Never substitute
+        // the current video price for a visit whose original fee is unknown.
+        if (appointment.getConsultationFee() == null) return false;
+        issueConsultationBill(appointment, appointment.getConsultationFee(), actor, role);
+        return true;
+    }
+
+    private Bill issueConsultationBill(Appointment appointment, BigDecimal fee, LocalAccount actor, String role) {
+        Long appointmentId = appointment.getId();
         if (fee == null) {
             throw new BadRequestException("Appointment does not have a valid consultation fee");
         }
@@ -173,7 +194,7 @@ public class BillService {
                 null
         );
 
-        return toBillResponse(saved);
+        return saved;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)

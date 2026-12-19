@@ -60,7 +60,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 @RequiresDisposablePostgres
 @DataJpaTest(properties = "spring.sql.init.mode=never", showSql = false)
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
-@Import({PostgresTestTarget.TestDataSourceConfiguration.class, AppointmentService.class, AppointmentSlotService.class, DoctorAvailabilityService.class,
+@Import({PostgresTestTarget.TestDataSourceConfiguration.class, AppointmentService.class, BillService.class, AppointmentSlotService.class, DoctorAvailabilityService.class,
         DoctorLocationService.class, DoctorManagementAccess.class, AuditLogService.class, LgdDistrictDirectory.class})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Transactional(propagation = Propagation.NOT_SUPPORTED)

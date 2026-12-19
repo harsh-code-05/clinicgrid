@@ -762,6 +762,10 @@ export default function DoctorDashboard() {
               {formatTime(completingAppt.slot?.endTime)})
             </div>
 
+            <p>
+              Completing this visit creates an unpaid invoice using the booked fee.
+              Existing invoices stay unchanged. Visits without a recorded fee need admin review.
+            </p>
             {completeError && (
               <div
                 className="dashboard-alert alert-error"

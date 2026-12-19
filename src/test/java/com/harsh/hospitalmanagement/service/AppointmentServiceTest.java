@@ -68,6 +68,7 @@ class AppointmentServiceTest {
     @Mock
     private UserRepository userRepository;
 
+    @Mock private BillService billService;
     private AppointmentService appointmentService;
 
     @BeforeEach
@@ -80,7 +81,7 @@ class AppointmentServiceTest {
                 auditLogService,
                 doctorApplicationRepository,
                 userRepository,
-                Clock.system(IST)
+                billService, Clock.system(IST)
         );
         stubUserRole("patient@test.com", Role.PATIENT);
         stubUserRole("doctor@test.com", Role.DOCTOR);
@@ -635,7 +636,7 @@ class AppointmentServiceTest {
         // 2026-11-15 10:00 IST == 2026-11-15T04:30:00Z
         AppointmentService fixedClockService = new AppointmentService(
                 appointmentRepository, appointmentSlotRepository, patientRepository, doctorRepository, auditLogService,
-                doctorApplicationRepository, userRepository, Clock.fixed(Instant.parse("2026-11-15T04:30:00Z"), IST));
+                doctorApplicationRepository, userRepository, billService, Clock.fixed(Instant.parse("2026-11-15T04:30:00Z"), IST));
 
         givenLockedAppointment(appointment);
         givenLockedSlot(slot);
@@ -688,7 +689,7 @@ class AppointmentServiceTest {
         Clock beforeStart = Clock.fixed(Instant.parse("2026-11-15T04:29:59Z"), IST);
         AppointmentService fixedClockService = new AppointmentService(
                 appointmentRepository, appointmentSlotRepository, patientRepository, doctorRepository,
-                auditLogService, doctorApplicationRepository, userRepository, beforeStart);
+                auditLogService, doctorApplicationRepository, userRepository, billService, beforeStart);
 
         givenLockedAppointment(appointment);
         givenLockedSlot(slot);
@@ -874,6 +875,7 @@ class AppointmentServiceTest {
         when(appointmentRepository.save(any(Appointment.class))).thenAnswer(inv -> inv.getArgument(0));
 
         Appointment completed = appointmentService.completeAppointment(30L, account("doctor@test.com"), "ROLE_DOCTOR");
+        verify(billService).billCompletedVisit(appointment, account("doctor@test.com"), "ROLE_DOCTOR");
 
         assertThat(completed.getStatus()).isEqualTo(AppointmentStatus.COMPLETED);
         assertThat(pastSlot.getStatus()).isEqualTo(SlotStatus.BOOKED);
@@ -1129,7 +1131,7 @@ class AppointmentServiceTest {
     void bookAndCancelEnforcePublicApprovalAndDoctorRoleAcrossV1AndV2() {
         AppointmentService guardedService = new AppointmentService(
                 appointmentRepository, appointmentSlotRepository, patientRepository, doctorRepository,
-                auditLogService, doctorApplicationRepository, userRepository, Clock.system(IST));
+                auditLogService, doctorApplicationRepository, userRepository, billService, Clock.system(IST));
 
         Patient patient = createPatient(1L, "patient@test.com");
         Doctor doctor = createDoctor(2L, "doctor@test.com");
@@ -1232,12 +1234,12 @@ class AppointmentServiceTest {
     void constructorRejectsNullDependenciesAndMissingUserIdFailsClosed() {
         assertThatThrownBy(() -> new AppointmentService(
                 appointmentRepository, appointmentSlotRepository, patientRepository, doctorRepository,
-                auditLogService, null, userRepository, Clock.system(IST)))
+                auditLogService, null, userRepository, billService, Clock.system(IST)))
                 .isInstanceOf(NullPointerException.class)
                 .hasMessage("DoctorApplicationRepository is required");
         assertThatThrownBy(() -> new AppointmentService(
                 appointmentRepository, appointmentSlotRepository, patientRepository, doctorRepository,
-                auditLogService, doctorApplicationRepository, null, Clock.system(IST)))
+                auditLogService, doctorApplicationRepository, null, billService, Clock.system(IST)))
                 .isInstanceOf(NullPointerException.class)
                 .hasMessage("UserRepository is required");
 

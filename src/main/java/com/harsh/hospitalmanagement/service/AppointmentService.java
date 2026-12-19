@@ -54,6 +54,7 @@ public class AppointmentService {
     private final DoctorApplicationRepository doctorApplicationRepository;
     private final UserRepository userRepository;
     private final Clock clock;
+    private final BillService billService;
     @Autowired(required = false)
     private HttpSessionRevocationRegistry sessionRevocationRegistry;
 
@@ -66,6 +67,7 @@ public class AppointmentService {
             AuditLogService auditLogService,
             DoctorApplicationRepository doctorApplicationRepository,
             UserRepository userRepository,
+            BillService billService,
             @Value("${hms.scheduling.zone-id:Asia/Kolkata}") String schedulingZoneId) {
         this(
                 appointmentRepository,
@@ -75,6 +77,7 @@ public class AppointmentService {
                 auditLogService,
                 doctorApplicationRepository,
                 userRepository,
+                billService,
                 Clock.system(ZoneId.of(schedulingZoneId))
         );
     }
@@ -87,7 +90,9 @@ public class AppointmentService {
             AuditLogService auditLogService,
             DoctorApplicationRepository doctorApplicationRepository,
             UserRepository userRepository,
+            BillService billService,
             Clock clock) {
+        this.billService = Objects.requireNonNull(billService, "BillService is required");
         this.appointmentRepository = Objects.requireNonNull(appointmentRepository, "AppointmentRepository is required");
         this.appointmentSlotRepository = Objects.requireNonNull(appointmentSlotRepository, "AppointmentSlotRepository is required");
         this.patientRepository = Objects.requireNonNull(patientRepository, "PatientRepository is required");
@@ -684,6 +689,8 @@ public class AppointmentService {
 
         Appointment savedAppointment = appointmentRepository.save(appointment);
 
+        boolean needsReview = !admin && !billService.billCompletedVisit(savedAppointment, actor, role);
+
         AuditEventType eventType = admin
                 ? AuditEventType.ADMIN_COMPLETED_APPOINTMENT
                 : AuditEventType.DOCTOR_COMPLETED_APPOINTMENT;
@@ -694,7 +701,8 @@ public class AppointmentService {
                 role,
                 "Appointment",
                 savedAppointment.getId(),
-                "Completed appointment ID " + savedAppointment.getId(),
+                "Completed appointment ID " + savedAppointment.getId()
+                        + (needsReview ? " (manual billing required: missing booked fee)" : ""),
                 null
         );
 
