@@ -81,7 +81,7 @@ import static org.mockito.Mockito.when;
         PostgresTestTarget.TestDataSourceConfiguration.class,
         DoctorApplicationService.class,
         UserService.class,
-        AppointmentService.class,
+        AppointmentService.class, BillService.class,
         AppointmentSlotService.class,
         DoctorAvailabilityService.class,
         DoctorLocationService.class,

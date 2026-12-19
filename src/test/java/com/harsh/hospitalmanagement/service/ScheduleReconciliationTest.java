@@ -13,6 +13,9 @@ import com.harsh.hospitalmanagement.entity.Specialization;
 import com.harsh.hospitalmanagement.entity.User;
 import com.harsh.hospitalmanagement.enums.AppointmentStatus;
 import com.harsh.hospitalmanagement.enums.ConsultationMode;
+import com.harsh.hospitalmanagement.enums.AuditEventType;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.doThrow;
 import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.SlotStatus;
 import com.harsh.hospitalmanagement.enums.VerificationActorRole;
@@ -72,13 +75,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 @DataJpaTest(properties = "spring.jpa.hibernate.ddl-auto=create-drop", showSql = false)
 @AutoConfigureTestDatabase(connection = EmbeddedDatabaseConnection.H2,
         replace = AutoConfigureTestDatabase.Replace.ANY)
-@Import({DoctorAvailabilityService.class, AppointmentSlotService.class, AppointmentService.class,
+@Import({DoctorAvailabilityService.class, AppointmentSlotService.class, AppointmentService.class, BillService.class,
         DoctorLocationService.class, DoctorManagementAccess.class, DoctorVerificationService.class,
         LgdDistrictDirectory.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class ScheduleReconciliationTest {
 
+    @Autowired private BillService billing;
     private LocalAccount admin;
     private final LocalDate day = LocalDate.now().plusDays(2);
 
@@ -534,6 +538,63 @@ class ScheduleReconciliationTest {
                 .isEqualTo(AppointmentStatus.CANCELLED);
     }
 
+    private Appointment pricedVisit(Patient patient, Doctor doctor) {
+        return transaction(() -> {
+            AppointmentSlot slot = storeSlot(doctor, LocalDate.now().minusDays(2), "09:00", "09:30", null);
+            slot.setStatus(SlotStatus.BOOKED);
+            slot.setOfferVersion(UUID.randomUUID());
+            slot.setConsultationMode(ConsultationMode.VIDEO);
+            slot.setFee(new BigDecimal("425.00"));
+            return storeAppointment(patient, slot, AppointmentStatus.CONFIRMED);
+        });
+    }
+
+    @Test
+    void doctorCompletionCreatesOneUnpaidInvoiceVisibleInMyBills() {
+        Doctor doctor = doctor();
+        Patient patient = patient();
+        Long id = pricedVisit(patient, doctor).getId();
+        var patientAccount = account(patient.getUser());
+        assertThat(billing.getPatientBills(patientAccount, "ROLE_PATIENT")).isEmpty();
+        appointmentService.completeAppointment(id, account(doctor.getUser()), "ROLE_DOCTOR");
+        var invoices = billing.getPatientBills(patientAccount, "ROLE_PATIENT");
+        assertThat(invoices).hasSize(1);
+        var invoice = invoices.getFirst();
+        assertThat(invoice.getAppointmentId()).isEqualTo(id);
+        assertThat(invoice.getAmount()).isEqualByComparingTo("425.00");
+        assertThat(invoice.getStatus().name()).isEqualTo("UNPAID");
+        assertThat(invoice.getItems()).hasSize(1);
+        assertThat(billing.generateBillForAppointment(id, admin, "ROLE_ADMIN").getId()).isEqualTo(invoice.getId());
+        assertThatThrownBy(() -> appointmentService.completeAppointment(id, account(doctor.getUser()), "ROLE_DOCTOR"))
+                .isInstanceOf(BadRequestException.class);
+        assertThat(billing.getPatientBills(patientAccount, "ROLE_PATIENT")).hasSize(1);
+    }
+
+    @Test
+    void failedBillingAuditRollsBackBothInvoiceAndCompletion() {
+        Doctor doctor = doctor();
+        Patient patient = patient();
+        Long id = pricedVisit(patient, doctor).getId();
+        doThrow(new IllegalStateException("Billing audit unavailable")).when(auditLogService)
+                .logEvent(eq(AuditEventType.BILL_GENERATED), any(), any(), any(), any(), any(), any());
+        assertThatThrownBy(() -> appointmentService.completeAppointment(id, account(doctor.getUser()), "ROLE_DOCTOR"))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Billing audit unavailable");
+        assertThat(appointmentRepository.findById(id).orElseThrow().getStatus()).isEqualTo(AppointmentStatus.CONFIRMED);
+        assertThat(billing.getPatientBills(account(patient.getUser()), "ROLE_PATIENT")).isEmpty();
+    }
+
+    @Test
+    void doctorCompletionPreservesPreexistingAdminInvoice() {
+        Doctor doctor = doctor();
+        Patient patient = patient();
+        Long id = pricedVisit(patient, doctor).getId();
+        var existing = billing.generateBillForAppointment(id, admin, "ROLE_ADMIN");
+        appointmentService.completeAppointment(id, account(doctor.getUser()), "ROLE_DOCTOR");
+        var invoices = billing.getPatientBills(account(patient.getUser()), "ROLE_PATIENT");
+        assertThat(invoices).hasSize(1);
+        assertThat(invoices.getFirst().getId()).isEqualTo(existing.getId());
+    }
+
     @Test
     void completionKeepsOriginalSlotWhenAvailabilityMovesAfterCompletion() {
         Doctor doctor = doctor();
@@ -558,6 +619,7 @@ class ScheduleReconciliationTest {
         Appointment completed = appointmentService.completeAppointment(appointment.getId(),
                 account(doctor.getUser()), "ROLE_DOCTOR");
         assertThat(completed.getStatus()).isEqualTo(AppointmentStatus.COMPLETED);
+        assertThat(billing.getPatientBills(account(patient.getUser()), "ROLE_PATIENT")).isEmpty();
         availabilityService.updateAvailability(availabilityId, future, admin, true);
         assertThat(slotService.getSlotById(completed.getSlot().getId())).satisfies(slot -> {
             assertThat(slot.isRetired()).isTrue();
