@@ -24,6 +24,16 @@ class HealthQuestionTest {
             assertEquals("", HealthQuestion.checked(answer));
     }
 
+    @Test void typeLabelsDoNotDisableOtherSafetyChecks() {
+        String labels = "Type 1 diabetes, Type 2 diabetes";
+        assertEquals(labels, HealthQuestion.checked(labels));
+        assertEquals("", HealthQuestion.checked(labels + " 10 units"));
+        assertEquals("", HealthQuestion.checked("Type 2: take insulin"));
+        assertEquals("", HealthQuestion.checked("Type 20"));
+        assertEquals("", HealthQuestion.definition("diabetes symptoms", 0));
+        assertTrue(HealthQuestion.definition("what is insulin", 0).contains("hormone"));
+    }
+
     @Test void billingRequiresExplicitIntent() {
         assertTrue(AssistantReads.billQuestion("Show my bills"));
         assertFalse(AssistantReads.billQuestion("pay my bill"));

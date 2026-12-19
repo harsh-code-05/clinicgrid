@@ -207,6 +207,8 @@ public class PatientAssistantService {
         }
         if (portal && !Boolean.TRUE.equals(request.allowEducation())
                 && !HealthQuestion.resolve(content, List.of()).isEmpty()) {
+            String local = HealthQuestion.definition(HealthQuestion.resolve(content, List.of()), language);
+            if (!local.isEmpty()) return localReply(local);
             return new AiResponse(List.of(
                     "To ask a general health question, enable Allow Groq and send it again without personal details.",
                     "General health question ke liye Allow Groq select karein aur bina personal details ke phir se poochhein.",
@@ -223,6 +225,10 @@ public class PatientAssistantService {
                 if (!safe.isEmpty()) {
                     int lang = PortalPlan.language(content);
                     String reply = groq.educate(safe, lang);
+                    if (reply.isBlank()) {
+                        String local = HealthQuestion.definition(safe, lang);
+                        if (!local.isEmpty()) return localReply(local);
+                    }
                     String fallback = List.of("I couldn't verify a general answer. Please ask a clinician.",
                             "Abhi jawab nahi mil saka. Doctor se poochhein.",
                             "अभी जवाब उपलब्ध नहीं है। डॉक्टर से पूछें।").get(lang);

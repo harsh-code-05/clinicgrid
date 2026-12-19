@@ -95,6 +95,22 @@ class PatientAssistantServiceTest {
     }
 
     @Test
+    void diabetesDefinitionWorksWithoutConsentAndWhenGroqReturnsNothing() {
+        when(aiEngine.isGroqEnabled()).thenReturn(true);
+        var who = patient();
+        var chat = session(who);
+        String q = "Diabetes kya hai?";
+        var local = service.send(who, chat.id(), request(q)).messages().getLast();
+        assertThat(local.content()).contains("glucose", "NIH/NIDDK");
+        verifyNoInteractions(groq);
+        when(groq.educate("diabetes kya hai", 1)).thenReturn("", "Generated explanation");
+        for (String expected : java.util.List.of(local.content(), "Generated explanation")) {
+            var optedIn = new AssistantDtos.SendMessage(UUID.randomUUID(), q, false, false, true);
+            assertThat(service.send(who, chat.id(), optedIn).messages().getLast().content()).isEqualTo(expected);
+        }
+    }
+
+    @Test
     void pastBookingsAndProfileQuestionsStayLocal() {
         var who = patient();
         var chat = session(who);

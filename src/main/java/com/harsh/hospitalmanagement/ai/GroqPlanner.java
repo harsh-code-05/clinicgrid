@@ -55,7 +55,12 @@ class GroqPlanner {
             numbers, medications, treatment instructions, personal conclusions or record details.
             Explain simply. Adjust detail to the question. If uncertain, refer to a clinician.
             Reply in """ + " " + List.of("English", "natural Hinglish in Latin script", "Hindi in Devanagari").get(language);
-        return HealthQuestion.checked(complete(system, safeQuestion));
+        String generated = complete(system, safeQuestion);
+        String checked = HealthQuestion.checked(generated);
+        if (checked.isBlank()) {
+            LOG.warn("Education fallback: {}", generated.isBlank() ? "no_usable_completion" : "health_filter");
+        }
+        return checked;
     }
 
     // The caller supplies a controlled specialty phrase, never a patient message or city.
