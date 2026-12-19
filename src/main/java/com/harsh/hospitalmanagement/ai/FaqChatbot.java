@@ -89,7 +89,7 @@ public class FaqChatbot {
         String text = Normalizer.normalize(message, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT)
                 .replaceAll("[^\\p{L}\\p{N}]+", " ").strip();
         return EMERGENCY.matcher(text).find()
-                || message.toLowerCase(Locale.ROOT).matches("(?s).*(seene mein dard|saans nahi aa|सीने में दर्द|सांस नहीं आ|साँस नहीं आ|बेहोश|आत्महत्या).*");
+                || message.toLowerCase(Locale.ROOT).matches("(?s).*(seene (mein|me) dard|saans nahi aa|shortness of breath|difficulty breathing|heavy bleeding|chest pressure|सांस लेने में दिक्कत|सीने में दर्द|सांस नहीं आ|साँस नहीं आ|बेहोश|आत्महत्या).*");
     }
 
     public String answer(String message) {

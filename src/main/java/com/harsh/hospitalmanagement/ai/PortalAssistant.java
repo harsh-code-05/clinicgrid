@@ -14,9 +14,17 @@ class PortalAssistant {
     private final SpecializationRepository specialties;
     private final DoctorDiscoveryService doctors;
     private final FaqChatbot faq;
+    private final AssistantReads reads;
 
     PortalAssistant(GroqPlanner planner, SpecializationRepository specialties,
                     DoctorDiscoveryService doctors, FaqChatbot faq) {
+        this(planner, specialties, doctors, faq, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    PortalAssistant(GroqPlanner planner, SpecializationRepository specialties,
+                    DoctorDiscoveryService doctors, FaqChatbot faq, AssistantReads reads) {
+        this.reads = reads;
         this.planner = planner;
         this.specialties = specialties;
         this.doctors = doctors;
@@ -47,7 +55,10 @@ class PortalAssistant {
             topics = List.of(PortalPlan.Step.VIDEO);
         if (appointments != null && topics.contains(PortalPlan.Step.STATUS))
             return guide(PortalPlan.render(List.of(PortalPlan.Step.STATUS), lang) + "\n\n" + appointments);
-        String directory = directory(text, lang);
+        boolean tomorrow = text.matches("(?Us).*\\b(tomorrow|kal|कल)\\b.*");
+        String lookup = text.replaceAll("(?U)\\b(today|tomorrow|aaj|kal|आज|कल|available|availability|slots?)\\b", " ")
+                .replaceAll(" +", " ").strip();
+        String directory = directory(normalize(lookup), lang, tomorrow);
         if (directory != null) return guide(directory);
         var request = PortalRequest.from(text, topics, lang);
         String reply = planner.respond(request);
@@ -62,6 +73,12 @@ class PortalAssistant {
     private static AiResponse guide(String answer) {
         return new AiResponse(answer, AiResponseSource.FAQ_FALLBACK);
     }
+
+    private static final Pattern SPECIALTY_PHRASE = Pattern.compile(
+            "(?U)\\b(?:eye|eyes|child|children|kids|kidney|brain|lung|lungs|stomach|hormone|bone|bones|"
+            + "aankh|bachchon|haddi|आंख|आँख|बच्चों|हड्डी)(?: ka| ke| के| का)? (?:doctor|specialist)\\b");
+    private static final Set<String> DIRECTORY_LABELS = Set.of("ophthalmology", "pediatrics", "neurology",
+            "nephrology", "pulmonology", "gastroenterology", "endocrinology", "gynecology", "orthopedics");
 
     static final String DIRECTORY = "ClinicGrid directory\n";
     private static final Pattern LEADING_CITY = Pattern.compile(
@@ -133,9 +150,15 @@ class PortalAssistant {
             "विशेषज्ञता और शहर साथ लिखें, जैसे cardiologist in Mumbai.").get(lang);
     }
 
-    private String directory(String text, int lang) {
+    private String directory(String text, int lang, boolean tomorrow) {
         if (!text.matches("(?Us).*\\b(doctor[s]?|find|search|dikhao|chahiye|specialist|[a-z]+ologist[s]?|डॉक्टर|खोजें)\\b.*")) return null;
         try {
+            var phrase = SPECIALTY_PHRASE.matcher(text);
+            if (phrase.find()) {
+                String label = planner.specialty(phrase.group());
+                if (label == null || !DIRECTORY_LABELS.contains(label)) return guideCity(lang);
+                text = phrase.replaceFirst(label);
+            }
             for (var spec : specialties.findAllByOrderByNameAsc()) {
                 String name = spec.getName().strip().toLowerCase(Locale.ROOT);
                 if (name.isBlank()) continue;
@@ -153,7 +176,13 @@ class PortalAssistant {
                             .filter(c -> c.city() != null && !c.city().isBlank())
                             .map(c -> c.city().strip() + (c.state() == null || c.state().isBlank() ? "" : ", " + c.state().strip()))
                             .distinct().collect(Collectors.joining(" / "));
-                        return d.displayName() + (places.isEmpty() ? "" : " — " + places);
+                        String label = d.displayName() + (places.isEmpty() ? "" : " — " + places);
+                        if (reads == null) return label;
+                        try {
+                            return label + "\n" + reads.availability(d.doctorId(), city, mode, tomorrow, lang);
+                        } catch (RuntimeException unavailable) {
+                            return label;
+                        }
                     }).collect(Collectors.joining("\n"));
                 String scope = city == null ? ""
                     : Character.toUpperCase(city.charAt(0)) + city.substring(1) + " · ";

@@ -25,6 +25,8 @@ import java.util.UUID;
 @Service
 public class PatientAssistantService {
 
+    private final AssistantReads reads;
+    private final GroqPlanner groq;
     private final PatientService patients;
     private final AiChatSessionRepository sessions;
     private final AiChatMessageRepository messages;
@@ -34,7 +36,7 @@ public class PatientAssistantService {
     private final AppointmentRepository appointmentRepository;
     private final TransactionTemplate transactionTemplate;
 
-    public PatientAssistantService(PatientService patients,
+    public PatientAssistantService(PatientService patients, AssistantReads reads, GroqPlanner groq,
                                    AiChatSessionRepository sessions,
                                    AiChatMessageRepository messages,
                                    FaqChatbot chatbot,
@@ -43,6 +45,8 @@ public class PatientAssistantService {
                                    AppointmentRepository appointmentRepository,
                                    PlatformTransactionManager transactionManager) {
         this.patients = patients;
+        this.reads = reads;
+        this.groq = groq;
         this.sessions = sessions;
         this.messages = messages;
         this.chatbot = chatbot;
@@ -111,21 +115,7 @@ public class PatientAssistantService {
                     FaqChatbot.EMERGENCY_RESPONSE, optInAppointments, AiResponseSource.EMERGENCY_ESCALATION);
         }
 
-        // 4. Resolve opt-in appointment context if consented by patient
-        String appointmentContext = null;
-        if (optInAppointments) {
-            appointmentContext = buildSanitizedAppointmentSummary(actor.id());
-        }
-
-        // 5. Remote AI inference (EXECUTED OUTSIDE DATABASE TRANSACTION AND ROW LOCK)
-        String prompt = content;
-        if (aiEngine.isGroqEnabled() && PortalAssistant.followUp(content)) {
-            var recent = messages.findRecent(sessionId, Long.MAX_VALUE, PageRequest.of(0, 8));
-            var questions = recent.stream().filter(m -> m.getRole() == AiChatMessage.Role.USER)
-                    .map(AiChatMessage::getContent).toList();
-            prompt = PortalAssistant.resolve(content, questions);
-        }
-        AiResponse aiResponse = aiEngine.generateResponse(prompt, appointmentContext);
+        AiResponse aiResponse = answer(actor.id(), sessionId, content, request);
 
         // 6. Persist turn under PESSIMISTIC_WRITE lock
         return commitTurn(sessionId, patient.getId(), request.requestId(), content,
@@ -190,6 +180,46 @@ public class PatientAssistantService {
             return new AssistantDtos.Turn(saved.stream().map(AssistantDtos.Message::of).toList());
         }
         return null;
+    }
+
+    private AiResponse answer(Long userId, Long sessionId, String content, AssistantDtos.SendMessage request) {
+        boolean portal = aiEngine.isGroqEnabled();
+        if (Boolean.TRUE.equals(request.includeBills()) && AssistantReads.billQuestion(content)) {
+            return new AiResponse(reads.bills(userId, PortalPlan.language(content)), AiResponseSource.FAQ_FALLBACK);
+        }
+        if (portal && !Boolean.TRUE.equals(request.allowEducation())
+                && !HealthQuestion.resolve(content, List.of()).isEmpty()) {
+            return new AiResponse(List.of(
+                    "To ask a general health question, enable Allow Groq and send it again without personal details.",
+                    "General health question ke liye Allow Groq select karein aur bina personal details ke phir se poochhein.",
+                    "सामान्य स्वास्थ्य जानकारी के लिए Allow Groq चुनें और बिना निजी जानकारी के फिर से पूछें।")
+                    .get(PortalPlan.language(content)), AiResponseSource.FAQ_FALLBACK);
+        }
+        boolean education = portal && Boolean.TRUE.equals(request.allowEducation());
+        String prompt = content;
+        if (education || (portal && PortalAssistant.followUp(content))) {
+            var questions = messages.findRecent(sessionId, Long.MAX_VALUE, PageRequest.of(0, 5)).stream()
+                    .filter(m -> m.getRole() == AiChatMessage.Role.USER).map(AiChatMessage::getContent).toList();
+            if (education) {
+                String safe = HealthQuestion.resolve(content, questions);
+                if (!safe.isEmpty()) {
+                    int lang = PortalPlan.language(content);
+                    String reply = groq.educate(safe, lang);
+                    String fallback = List.of("I couldn't verify a general answer. Please ask a clinician.",
+                            "Abhi jawab nahi mil saka. Doctor se poochhein.",
+                            "अभी जवाब उपलब्ध नहीं है। डॉक्टर से पूछें।").get(lang);
+                    return new AiResponse(reply.isBlank() ? fallback : PortalRequest.PREFIX + reply,
+                            AiResponseSource.FAQ_FALLBACK);
+                }
+            }
+            if (PortalAssistant.followUp(content)) prompt = PortalAssistant.resolve(content, questions);
+        }
+        String context = request.optInAppointments() ? buildSanitizedAppointmentSummary(userId) : null;
+        if (portal && context != null && content.toLowerCase(java.util.Locale.ROOT)
+                .matches("(?s).*(appointment history|past appointments|recent appointments|pichli appointment|पिछली अपॉइंटमेंट).*")) {
+            return new AiResponse(context, AiResponseSource.FAQ_FALLBACK);
+        }
+        return aiEngine.generateResponse(prompt, context);
     }
 
     private String buildSanitizedAppointmentSummary(Long userId) {

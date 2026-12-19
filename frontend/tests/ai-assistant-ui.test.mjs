@@ -114,7 +114,7 @@ test('refresh reloads owned history, sends text and restores ready state', async
   view.change('New question');
   await view.submit();
   assert.equal(view.sent.length, 1);
-  assert.deepEqual(Object.keys(view.sent[0].request).sort(), ['content', 'includeAppointments', 'requestId']);
+  assert.deepEqual(Object.keys(view.sent[0].request).sort(), ['allowEducation', 'content', 'includeAppointments', 'includeBills', 'requestId']);
   assert.match(text(view.render()), /New reply/);
   assert.equal(view.input().props.value, '');
   await view.unmount();
@@ -146,10 +146,12 @@ test('AI Assistant interface explains its medical scope, disclaimer, and opt-in 
   const view = await setup();
   await view.settle();
   assert.match(text(view.render()), /Medical Disclaimer/);
-  assert.match(text(view.render()), /Portal guidance only/);
+  assert.match(text(view.render()), /General education and portal help only/);
   assert.doesNotMatch(text(view.render()), /Hugging Face|apiToken|secret/);
   const checkboxes = nodes(view.render()).filter((node) => node.type === 'input' && node.props.type === 'checkbox');
-  assert.equal(checkboxes.length, 1);
+  assert.equal(checkboxes.length, 3);
+  assert.match(text(view.render()), /Allow Groq/);
+  assert.ok(checkboxes.every(box => box.props.checked === false));
   assert.equal(checkboxes[0].props.checked, false);
   await view.unmount();
 });
@@ -223,5 +225,14 @@ test('Enter submits, Shift+Enter and IME composition do not submit', async () =>
   assert.equal(submitted, 1);
   assert.equal(prevented, 1);
   assert.equal(view.button('Send').props.disabled, true);
+  await view.unmount();
+});
+
+test('directory responses render slot details from the server source', async () => {
+  const view = await setup();
+  await view.settle(0, [{ ...messages[1], source: 'DOCTOR_DIRECTORY',
+    content: 'Kanpur · Cardiology\nDr Example\n2026-12-20 (Asia/Kolkata) · 12:00 VIDEO' }]);
+  const slots = nodes(view.render()).find(n => n.props.className === 'assistant-slots');
+  assert.match(text(slots), /12:00 VIDEO/);
   await view.unmount();
 });

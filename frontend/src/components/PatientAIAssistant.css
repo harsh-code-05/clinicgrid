@@ -42,3 +42,19 @@
   .patient-assistant .assistant-message { max-width:96%; }
   .patient-assistant .assistant-composer-actions { align-items:flex-start; }
 }
+.patient-assistant .assistant-suggestions { display:flex; flex-wrap:wrap; gap:8px; }
+.patient-assistant .assistant-suggestions button { text-align:left; font-size:13px; border-radius:16px; }
+.patient-assistant .assistant-suggestions button:hover { background:var(--accent-bg); border-color:var(--accent); }
+.patient-assistant .assistant-directory { display:grid; gap:6px; }
+.patient-assistant .assistant-directory > strong { border-bottom:1px solid var(--border); padding-bottom:8px; }
+.patient-assistant .assistant-slots { font-size:13px; background:var(--accent-bg); padding:8px; border-radius:6px; }
+.patient-assistant .assistant-message-user { border-bottom-right-radius:2px; }
+.patient-assistant .assistant-message-assistant { border-bottom-left-radius:2px; }
+.patient-assistant .assistant-typing span { color:var(--accent); font-size:10px; }
+.patient-assistant .assistant-opt-in-label input { flex:none; accent-color:var(--accent); }
+@media(max-width:520px) {
+  .patient-assistant .assistant-composer-actions { flex-direction:column; }
+  .patient-assistant .assistant-composer-actions button { width:100%; }
+  .patient-assistant header { flex-wrap:wrap; }
+  .patient-assistant textarea { font-size:16px; min-height:68px; }
+}

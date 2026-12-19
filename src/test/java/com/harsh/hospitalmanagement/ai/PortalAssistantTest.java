@@ -15,6 +15,22 @@ class PortalAssistantTest {
     private final GroqPlanner groq = mock(GroqPlanner.class);
     private final PortalAssistant assistant = new PortalAssistant(groq, null, null, new FaqChatbot());
 
+    @Test void specialtyTranslationOnlyReceivesTheMatchedPhrase() {
+        var specialties = mock(SpecializationRepository.class);
+        var doctors = mock(DoctorDiscoveryService.class);
+        var spec = mock(Specialization.class);
+        when(spec.getName()).thenReturn("Ophthalmology");
+        when(spec.getId()).thenReturn(9L);
+        when(specialties.findAllByOrderByNameAsc()).thenReturn(List.of(spec));
+        when(groq.specialty("eye doctor")).thenReturn("ophthalmology", "untrusted");
+        var portal = new PortalAssistant(groq, specialties, doctors, new FaqChatbot());
+        portal.reply("Find an eye doctor in Kanpur", null);
+        verify(groq).specialty("eye doctor");
+        verify(doctors).discoverDoctors(9L, "kanpur", null);
+        portal.reply("Find an eye doctor in Pune", null);
+        verifyNoMoreInteractions(doctors);
+    }
+
     @Test void cityAliasesAndClinicLabels() {
         var aliases = LgdDistrictDirectory.locationAliases("Kanpur");
         assertTrue(aliases.contains("kanpur nagar"));

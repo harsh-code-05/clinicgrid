@@ -63,6 +63,8 @@ import static org.mockito.Mockito.*;
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class PatientAssistantPostgresTest {
+    @org.springframework.test.context.bean.override.mockito.MockitoBean private AssistantReads reads;
+    @org.springframework.test.context.bean.override.mockito.MockitoBean private GroqPlanner groq;
 
     @TestConfiguration
     static class TestConfig {
