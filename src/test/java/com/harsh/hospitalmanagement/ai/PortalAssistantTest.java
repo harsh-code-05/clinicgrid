@@ -52,6 +52,8 @@ class PortalAssistantTest {
         when(doctors.discoverDoctors(1L, null, null)).thenReturn(List.of(doc));
         when(doctors.discoverDoctors(1L, "kanpur", null)).thenReturn(List.of(doc));
         var portal = new PortalAssistant(groq, specialties, doctors, new FaqChatbot());
+        String count = portal.reply("kanpur me cardiology ke kitne doctor hai ?", null).content();
+        assertTrue(count.contains("Kanpur · Cardiology") && count.contains("doctors: 1"), count);
         for (String query : List.of("cardiologist", "cardiologist in Kanpur")) {
             String reply = portal.reply(query, null).content();
             assertTrue(reply.contains("Dr Test — Kanpur Nagar, Uttar Pradesh"));

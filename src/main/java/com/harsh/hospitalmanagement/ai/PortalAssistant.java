@@ -94,6 +94,8 @@ class PortalAssistant {
         if (q.endsWith(" video") && q.contains(" in "))
             q = "video " + q.substring(0, q.length() - 6);
         q = q.replaceFirst("(?U)^([a-z]+ologists?)(?: doctor)?+ (?!near |in |from )([\\p{L}\\p{M}]+(?: [\\p{L}\\p{M}]+){0,2}) (?:mein|me|में)(?: dikhao| chahiye| doctor)?$", "$1 in $2");
+        q = q.replaceFirst("(?U)^([\\p{L}\\p{M} ]{1,60}?) (?:me|mein|में) ([a-z]+) (?:ke )?(?:kitne|kitney|कितने) doctors?(?: hai| hain| हैं)?$",
+                "how many $2 doctors in $1");
         var m = LEADING_CITY.matcher(q);
         if (m.matches() && !CITY.matcher(q).find()
                 && !m.group(1).matches(".*\\b(show|me|find|search|doctor|want|need|a|the|an|top|best|good|any|video|please|near|available|local|consult|see|book|my|is|for|looking|chahiye|mujhe)\\b.*"))
@@ -170,7 +172,9 @@ class PortalAssistant {
                 if ("me".equals(city) || "my area".equals(city)
                         || (city == null && text.matches("(?Us).*\\b(in|near|from|nearby|mein|में)\\b.*")))
                     return guideCity(lang);
-                String names = doctors.discoverDoctors(spec.getId(), city, mode).stream()
+                var matches = doctors.discoverDoctors(spec.getId(), city, mode);
+                boolean count = text.matches(".*(how many|kitne|kitney|कितने).*");
+                String names = matches.stream()
                     .limit(3).map(d -> {
                         String places = d.clinics().stream()
                             .filter(c -> c.city() != null && !c.city().isBlank())
@@ -187,6 +191,11 @@ class PortalAssistant {
                 String scope = city == null ? ""
                     : Character.toUpperCase(city.charAt(0)) + city.substring(1) + " · ";
                 String header = DIRECTORY + scope + spec.getName() + (mode == null ? "" : " · Video") + "\n";
+                if (count) {
+                    String total = matches.size() + (matches.size() == DoctorDiscoveryService.MAX_DISCOVERY_RESULTS ? "+" : "");
+                    header += List.of("Matching doctors", "ClinicGrid par matching doctors", "मिलने वाले डॉक्टर").get(lang)
+                            + ": " + total + (matches.size() > 3 ? " (first 3 shown)" : "") + "\n";
+                }
                 if (names.isBlank()) return header + List.of(
                     "I couldn't find a matching doctor on ClinicGrid. Try another city or check the specialty in Book Appointment.",
                     "ClinicGrid par matching doctor nahi mila. Dusri city try karein ya Book Appointment mein specialty check karein.",
