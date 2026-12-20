@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { requirePracticeDistrictDirectory } from '../api/responseValidation';
 import api from '../api/axios';
 import googleMapsAttribution from '../assets/discovery/google-maps-attribution.png';
 import { formatLocation } from '../utils/discoveryLocation';
@@ -10,14 +11,17 @@ const MAX_LOCATION_CHARS = 100;
 const SEARCHING = 'Searching locations…';
 
 function isSuggestion(location) {
-  const isGooglePrediction = location?.source === 'GOOGLE_PLACES' && ['CITY', 'AREA'].includes(location.type);
-  const isNearbyCity = location?.source === 'GOOGLE_GEOCODING' && location.type === 'CITY';
-  return typeof location?.id === 'string' && location.id.trim() &&
-    typeof location.name === 'string' && location.name.trim() &&
-    typeof location.state === 'string' && location.state.trim() &&
-    (location.parentCity == null || typeof location.parentCity === 'string') &&
-    ((location.type === 'DISTRICT' && location.source === 'LGD') ||
-      ((isGooglePrediction || isNearbyCity) && location.placeId === location.id));
+  if (!location || typeof location !== 'object') return false;
+  if (typeof location.id !== 'string' || !location.id.trim()) return false;
+  if (typeof location.name !== 'string' || !location.name.trim()) return false;
+  if (typeof location.state !== 'string' || !location.state.trim()) return false;
+  if (location.parentCity != null && typeof location.parentCity !== 'string') return false;
+
+  const isGooglePrediction = location.source === 'GOOGLE_PLACES' && ['CITY', 'AREA'].includes(location.type) && location.placeId === location.id;
+  const isNearbyCity = ['GOOGLE_GEOCODING', 'LOCAL_DIRECTORY'].includes(location.source) && location.type === 'CITY';
+  const isDirectory = ['LGD', 'LOCAL_DIRECTORY'].includes(location.source) && ['CITY', 'AREA', 'DISTRICT'].includes(location.type);
+
+  return isGooglePrediction || isNearbyCity || isDirectory;
 }
 
 function canceled(failure) {
@@ -30,6 +34,57 @@ function LocationPin() {
       <path d="M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 1 1 14 0Z" />
       <circle cx="12" cy="10" r="2.4" />
     </svg>
+  );
+}
+
+function DistrictFields({ selection, onSelect }) {
+  const [states, setStates] = useState(null);
+  const [stateName, setStateName] = useState(selection?.type === 'DISTRICT' ? selection.state : '');
+
+  useEffect(() => {
+    let active = true;
+    api.get('/v2/discovery/districts')
+      .then(requirePracticeDistrictDirectory)
+      .then((rows) => { if (active) setStates(rows); })
+      .catch(() => { if (active) setStates([]); });
+    return () => { active = false; };
+  }, []);
+
+  if (!states) return <p role="status">Loading districts…</p>;
+  if (!states.length) return <p role="status">District list unavailable. Try typing a location.</p>;
+  const state = states.find((item) => item.name === stateName);
+  const choose = (event) => {
+    const district = state?.districts.find((item) => String(item.code) === event.target.value);
+    if (district) onSelect({
+      id: String(district.code), type: 'DISTRICT', name: district.name, state: state.name, source: 'LGD',
+    });
+  };
+
+  return (
+    <>
+      <label>State / Union Territory
+        <select value={stateName} onChange={(event) => setStateName(event.target.value)}>
+          <option value="">Choose state</option>
+          {states.map((item) => <option key={item.code} value={item.name}>{item.name}</option>)}
+        </select>
+      </label>
+      <label>District
+        <select disabled={!state} value="" onChange={choose}>
+          <option value="">Choose district</option>
+          {state?.districts.map((item) => <option key={item.code} value={item.code}>{item.name}</option>)}
+        </select>
+      </label>
+    </>
+  );
+}
+
+function DistrictPicker(props) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <details className="district-picker" onToggle={(event) => setExpanded(event.currentTarget.open)}>
+      <summary>Browse by State &amp; District</summary>
+      {expanded && <DistrictFields {...props} />}
+    </details>
   );
 }
 
@@ -105,8 +160,8 @@ export default function LocationAutocomplete({ value, onChange, invalid }) {
         throw new Error('Unexpected location suggestions response.');
       }
       const googleLocations = data.suggestions.filter((location) => location.source === 'GOOGLE_PLACES');
-      const districts = data.suggestions.filter((location) => location.source === 'LGD');
-      setSuggestions([...googleLocations, ...districts]);
+      const nonGoogleLocations = data.suggestions.filter((location) => location.source === 'LGD' || location.source === 'LOCAL_DIRECTORY');
+      setSuggestions([...googleLocations, ...nonGoogleLocations]);
       setGoogleStatus(data.googleStatus);
     } catch (failure) {
       if (request.isLatest() && !canceled(failure)) {
@@ -147,7 +202,7 @@ export default function LocationAutocomplete({ value, onChange, invalid }) {
   };
 
   const selectLocation = async (location) => {
-    if (location.source === 'LGD' || hasNearbyResult) {
+    if (location.source === 'LGD' || location.source === 'LOCAL_DIRECTORY' || hasNearbyResult) {
       commitLocation(location);
       return;
     }
@@ -190,8 +245,10 @@ export default function LocationAutocomplete({ value, onChange, invalid }) {
     setGoogleStatus('');
     setHasNearbyResult(false);
     setActiveIndex(-1);
-    const geolocation = navigator.geolocation;
-    if (!geolocation) {
+    const geolocation = typeof navigator !== 'undefined' && navigator.geolocation;
+    const isSecure = typeof window === 'undefined' || window.isSecureContext ||
+      ['localhost', '127.0.0.1'].includes(window.location?.hostname);
+    if (!isSecure || typeof geolocation?.getCurrentPosition !== 'function') {
       setProgress('');
       setError('Location is unavailable in this browser. Search by name instead.');
       return;
@@ -199,22 +256,36 @@ export default function LocationAutocomplete({ value, onChange, invalid }) {
 
     setProgress('Finding your location…');
     const request = sequencer.startRequest();
-    geolocation.getCurrentPosition(async ({ coords: { latitude, longitude } }) => {
+    geolocation.getCurrentPosition(async ({ coords } = {}) => {
       if (!request.isLatest()) return;
+      const { latitude, longitude } = coords || {};
+      if (typeof latitude !== 'number' || typeof longitude !== 'number' ||
+          !Number.isFinite(latitude) || !Number.isFinite(longitude) ||
+          Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
+        setProgress('');
+        setError('Your location is unavailable. Search by name instead.');
+        return;
+      }
       try {
         const { data } = await api.post('/v2/discovery/locations/nearby', {
           latitude: Math.round(latitude * 1000) / 1000,
           longitude: Math.round(longitude * 1000) / 1000,
         }, { signal: request.signal });
         if (!request.isLatest()) return;
-        if (!isSuggestion(data) || data.source !== 'GOOGLE_GEOCODING') {
+        if (!isSuggestion(data) || !['GOOGLE_GEOCODING', 'LOCAL_DIRECTORY'].includes(data.source)) {
           throw new Error('Unexpected nearby location response.');
         }
         setHasNearbyResult(true);
         setSuggestions([data]);
       } catch (failure) {
         if (request.isLatest() && !canceled(failure)) {
-          setError('Unable to find a nearby city. Search by name instead.');
+          if (failure?.response?.status === 422) {
+            setError('No supported location was found near you. Search by name instead.');
+          } else if (failure?.code === 'ERR_NETWORK') {
+            setError('Unable to connect to the location service. Check your connection or search by name.');
+          } else {
+            setError('Unable to resolve your location. Try again or search by name.');
+          }
         }
       } finally {
         if (request.isLatest()) setProgress('');
@@ -227,7 +298,7 @@ export default function LocationAutocomplete({ value, onChange, invalid }) {
         2: 'Your location is unavailable. Search by name instead.',
         3: 'The location request timed out. Search by name instead.',
       };
-      setError(messages[failure.code] ?? messages[2]);
+      setError(messages[failure?.code] ?? messages[2]);
     }, { timeout: 10000, maximumAge: 0 });
   };
 
@@ -275,7 +346,7 @@ export default function LocationAutocomplete({ value, onChange, invalid }) {
     </div>
   );
 
-  const googleCount = suggestions.filter((location) => location.source !== 'LGD').length;
+  const googleCount = suggestions.filter((location) => location.source?.startsWith('GOOGLE_')).length;
   const nearbyDisabled = Boolean(progress && progress !== SEARCHING);
   const searchStarted = !value.selection && value.text.trim().length >= MIN_LOCATION_CHARS;
 
@@ -339,26 +410,41 @@ export default function LocationAutocomplete({ value, onChange, invalid }) {
                   <div className="city-autocomplete__attribution">
                     <img src={googleMapsAttribution} alt="Google Maps" />
                   </div>
-                  {hasNearbyResult && <p className="city-autocomplete__status">Select the nearby city to use it.</p>}
+                  {hasNearbyResult && (
+                    <p className="city-autocomplete__status" role="status" aria-live="polite">
+                      Select the nearby city to use it.
+                    </p>
+                  )}
                   {suggestions.slice(0, googleCount).map(renderOption)}
                 </div>
               )}
               {googleCount < suggestions.length && (
-                <div role="group" aria-label="District suggestions">
+                <div role="group" aria-label="City, area and district suggestions">
+                  {hasNearbyResult && googleCount === 0 && (
+                    <p className="city-autocomplete__status" role="status" aria-live="polite">
+                      Select the nearby city to use it.
+                    </p>
+                  )}
                   {suggestions.slice(googleCount).map((location, index) => renderOption(location, index + googleCount))}
                 </div>
               )}
             </div>
+            <DistrictPicker selection={value.selection} onSelect={commitLocation} />
             {progress && <div className="city-autocomplete__status" role="status">{progress}</div>}
             {error && <div className="city-autocomplete__status city-autocomplete__status--error" role="alert">{error}</div>}
-            {(googleStatus === 'UNAVAILABLE' || googleStatus === 'DISABLED') && (
+            {googleStatus === 'UNAVAILABLE' && (
               <div className="city-autocomplete__status" role="status">
-                City and area suggestions may be unavailable. You can still search for districts.
+                City and area suggestions may be unavailable from Google. Directory search remains available for cities, areas, and districts.
               </div>
             )}
             {!progress && !error && !suggestions.length && searchStarted && (
               <div className="city-autocomplete__status city-autocomplete__status--empty" role="status">
                 No matching locations found
+              </div>
+            )}
+            {!progress && !error && !value.selection && value.text.trim().length > 0 && value.text.trim().length < MIN_LOCATION_CHARS && (
+              <div className="city-autocomplete__status" role="status">
+                Type at least 2 characters to search
               </div>
             )}
           </div>

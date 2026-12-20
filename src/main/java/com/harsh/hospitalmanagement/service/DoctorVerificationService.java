@@ -4,8 +4,10 @@ import com.harsh.hospitalmanagement.dto.DoctorVerificationQueueItemResponse;
 import com.harsh.hospitalmanagement.dto.DoctorVerificationQueueResponse;
 import com.harsh.hospitalmanagement.dto.DoctorVerificationResponse;
 import com.harsh.hospitalmanagement.entity.Doctor;
+import com.harsh.hospitalmanagement.entity.DoctorApplication;
 import com.harsh.hospitalmanagement.entity.DoctorVerificationDocument;
 import com.harsh.hospitalmanagement.entity.DoctorVerificationHistory;
+import com.harsh.hospitalmanagement.enums.ApplicationStatus;
 import com.harsh.hospitalmanagement.enums.Role;
 import com.harsh.hospitalmanagement.enums.VerificationActorRole;
 import com.harsh.hospitalmanagement.enums.VerificationDocumentKind;
@@ -16,6 +18,7 @@ import com.harsh.hospitalmanagement.exception.DocumentIntegrityException;
 import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.exception.ResourceNotFoundException;
 import com.harsh.hospitalmanagement.repository.AppointmentSlotRepository;
+import com.harsh.hospitalmanagement.repository.DoctorApplicationRepository;
 import com.harsh.hospitalmanagement.repository.DoctorRepository;
 import com.harsh.hospitalmanagement.repository.DoctorVerificationDocumentRepository;
 import com.harsh.hospitalmanagement.repository.DoctorVerificationHistoryRepository;
@@ -35,6 +38,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.Year;
 import java.util.Collection;
 import java.util.Comparator;
@@ -50,6 +54,7 @@ import java.util.stream.Stream;
 public class DoctorVerificationService {
 
     private static final List<VerificationStatus> ADMIN_QUEUE_STATUSES = List.of(
+            VerificationStatus.UNVERIFIED,
             VerificationStatus.SUBMITTED,
             VerificationStatus.UNDER_REVIEW,
             VerificationStatus.REJECTED,
@@ -61,37 +66,23 @@ public class DoctorVerificationService {
     private final DoctorVerificationHistoryRepository history;
     private final AppointmentSlotRepository slots;
     private final DoctorRepository doctors;
+    private final DoctorApplicationRepository applications;
     private final DoctorVerificationDocumentRepository documents;
     private final DocumentStorage documentStorage;
     private final VerificationImageValidator imageValidator;
 
-    DoctorVerificationService(DoctorManagementAccess access, DoctorVerificationHistoryRepository history,
-                              AppointmentSlotRepository slots) {
-        this(access, history, slots, null, null, null, null);
-    }
-
-    DoctorVerificationService(DoctorManagementAccess access, DoctorVerificationHistoryRepository history,
-                              AppointmentSlotRepository slots, DoctorRepository doctors) {
-        this(access, history, slots, doctors, null, null, null);
-    }
-
-    public DoctorVerificationService(DoctorManagementAccess access, DoctorVerificationHistoryRepository history,
-                                     AppointmentSlotRepository slots, DoctorRepository doctors,
-                                     DoctorVerificationDocumentRepository documents,
-                                     @Autowired(required = false) DocumentStorage documentStorage) {
-        this(access, history, slots, doctors, documents, documentStorage, null);
-    }
-
     @Autowired
     public DoctorVerificationService(DoctorManagementAccess access, DoctorVerificationHistoryRepository history,
                                      AppointmentSlotRepository slots, DoctorRepository doctors,
+                                     DoctorApplicationRepository applications,
                                      DoctorVerificationDocumentRepository documents,
                                      @Autowired(required = false) DocumentStorage documentStorage,
                                      @Autowired(required = false) VerificationImageValidator imageValidator) {
-        this.access = access;
-        this.history = history;
-        this.slots = slots;
-        this.doctors = doctors;
+        this.access = Objects.requireNonNull(access, "DoctorManagementAccess is required");
+        this.history = Objects.requireNonNull(history, "DoctorVerificationHistoryRepository is required");
+        this.slots = Objects.requireNonNull(slots, "AppointmentSlotRepository is required");
+        this.doctors = Objects.requireNonNull(doctors, "DoctorRepository is required");
+        this.applications = Objects.requireNonNull(applications, "DoctorApplicationRepository is required");
         this.documents = documents;
         this.documentStorage = documentStorage;
         this.imageValidator = imageValidator != null ? imageValidator : new VerificationImageValidator();
@@ -118,12 +109,34 @@ public class DoctorVerificationService {
                 .map(event -> new DoctorVerificationResponse.HistoryEntry(event.getPreviousStatus(),
                         event.getNewStatus(), event.getActorRole(), event.getOccurredAt()))
                 .toList();
+
+        String fullName = Stream.of(doctor.getFirstName(), doctor.getLastName())
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(part -> !part.isEmpty())
+                .collect(Collectors.joining(" "));
+        String doctorName = fullName.isEmpty() ? "Doctor #" + doctor.getId() : "Dr. " + fullName;
+        String email = doctor.getUser() != null ? doctor.getUser().getEmail() : null;
+        String specialization = doctor.getSpecialization() != null ? doctor.getSpecialization().getName() : null;
+        String qualification = doctor.getQualification();
+        Integer experience = doctor.getExperience();
+
+        boolean storageAvailable = documentStorage != null;
+        String documentStatus = resolveDocumentStatus(doctor, storageAvailable);
+
         return new DoctorVerificationResponse(
                 doctor.getId(),
+                doctorName,
+                email,
+                specialization,
+                qualification,
+                experience,
                 doctor.getVerificationStatus(),
                 doctor.getRegistrationNumber(),
                 doctor.getMedicalCouncil(),
                 doctor.getRegistrationYear(),
+                documentStatus,
+                storageAvailable,
                 extractLatestRejectionReason(historyEntities),
                 computeReviewVersion(doctor, historyEntities),
                 events
@@ -145,9 +158,6 @@ public class DoctorVerificationService {
         }
         if (size < 1 || size > MAX_QUEUE_PAGE_SIZE) {
             throw new BadRequestException("Page size must be between 1 and " + MAX_QUEUE_PAGE_SIZE);
-        }
-        if (statusFilter == VerificationStatus.UNVERIFIED) {
-            throw new BadRequestException("Status filter must be one of: SUBMITTED, UNDER_REVIEW, VERIFIED, REJECTED");
         }
 
         Collection<VerificationStatus> statuses = statusFilter != null
@@ -238,6 +248,21 @@ public class DoctorVerificationService {
 
     public VerificationStatus transition(Long doctorId, VerificationStatus next, String notes,
                                          String expectedReviewVersion, Authentication authentication) {
+        DoctorApplication lockedApplication = null;
+        Long preLockDoctorUserId = null;
+        if (next == VerificationStatus.VERIFIED) {
+            preLockDoctorUserId = access.requireAdminAndDoctorUserId(doctorId, authentication);
+            if (expectedReviewVersion == null || expectedReviewVersion.isBlank()) {
+                throw new BadRequestException("Review version is required");
+            }
+            Long applicationId = applications.findIdByUserId(preLockDoctorUserId).orElse(null);
+            if (applicationId != null) {
+                // Match DoctorApplicationService lock order (doctor_applications -> doctors -> users)
+                // to prevent AB-BA deadlocks with concurrent application approval/rejection.
+                lockedApplication = applications.findByIdForUpdate(applicationId).orElse(null);
+            }
+        }
+
         var manager = access.requireManager(doctorId, authentication);
         Doctor doctor = manager.doctor();
         VerificationStatus previous = doctor.getVerificationStatus();
@@ -288,8 +313,53 @@ public class DoctorVerificationService {
             throw new BadRequestException("Registration details and both verification documents are required");
         }
 
+        if (next == VerificationStatus.SUBMITTED
+                || next == VerificationStatus.UNDER_REVIEW
+                || next == VerificationStatus.VERIFIED) {
+            if (doctor.getUser() == null || doctor.getUser().getId() == null) {
+                throw new ConflictException("Doctor user account is required for verification");
+            }
+            Long doctorUserId = doctor.getUser().getId();
+            if (next == VerificationStatus.VERIFIED && !Objects.equals(doctorUserId, preLockDoctorUserId)) {
+                throw new ConflictException("Doctor account identity changed during verification approval");
+            }
+            boolean rejected = lockedApplication != null
+                    ? lockedApplication.getStatus() == ApplicationStatus.REJECTED
+                    : false;
+            if (rejected || !applications.isNotRejectedApplication(doctorUserId)) {
+                throw new ConflictException("Rejected doctor application cannot undergo verification");
+            }
+            if (next == VerificationStatus.VERIFIED) {
+                if (doctor.getUser().getRole() != Role.DOCTOR) {
+                    throw new ForbiddenException("Doctor role is required before verification approval");
+                }
+                if (lockedApplication != null) {
+                    if (lockedApplication.getUser() == null
+                            || !Objects.equals(lockedApplication.getUser().getId(), doctorUserId)) {
+                        throw new ConflictException("Doctor application does not match doctor account");
+                    }
+                    if (lockedApplication.getStatus() != ApplicationStatus.PENDING
+                            && lockedApplication.getStatus() != ApplicationStatus.APPROVED) {
+                        throw new ConflictException("Doctor application must be approved before verification approval");
+                    }
+                } else if (!applications.isEligibleForDoctorOperations(doctorUserId)) {
+                    throw new ConflictException("Doctor application must be approved before verification approval");
+                }
+            }
+        }
+
         if (next == VerificationStatus.SUBMITTED || next == VerificationStatus.VERIFIED) {
             verifyEvidenceCatalogAndStorage(doctor);
+        }
+
+        if (next == VerificationStatus.VERIFIED) {
+            access.requireLockedApprovalRoles(preLockDoctorUserId, authentication);
+            if (lockedApplication != null && lockedApplication.getStatus() == ApplicationStatus.PENDING) {
+                lockedApplication.setStatus(ApplicationStatus.APPROVED);
+                lockedApplication.setReviewedAt(LocalDateTime.now());
+                lockedApplication.setReviewedBy(manager.actor());
+                applications.save(lockedApplication);
+            }
         }
 
         doctor.setVerificationStatus(next);
@@ -351,7 +421,23 @@ public class DoctorVerificationService {
                 doctor, VerificationDocumentKind.QUALIFICATION, documents, documentStorage, imageValidator);
     }
 
-    private static DoctorVerificationQueueItemResponse toQueueItem(
+    private String resolveDocumentStatus(Doctor doctor, boolean storageAvailable) {
+        boolean hasDocs = doctor.getIdProofDocumentPath() != null || doctor.getQualificationDocumentPath() != null;
+        boolean hasBoth = doctor.getIdProofDocumentPath() != null && doctor.getQualificationDocumentPath() != null;
+
+        if (!storageAvailable) {
+            return hasDocs ? "STORAGE_UNAVAILABLE" : "MISSING";
+        }
+        if (hasBoth) {
+            return "SUBMITTED";
+        }
+        if (hasDocs) {
+            return "PARTIALLY_SUBMITTED";
+        }
+        return "MISSING";
+    }
+
+    private DoctorVerificationQueueItemResponse toQueueItem(
             Doctor doctor,
             List<DoctorVerificationHistory> entries) {
         String fullName = Stream.of(doctor.getFirstName(), doctor.getLastName())
@@ -360,7 +446,10 @@ public class DoctorVerificationService {
                 .filter(part -> !part.isEmpty())
                 .collect(Collectors.joining(" "));
         String doctorName = fullName.isEmpty() ? "Doctor #" + doctor.getId() : "Dr. " + fullName;
+        String email = doctor.getUser() != null ? doctor.getUser().getEmail() : null;
         String specialization = doctor.getSpecialization() != null ? doctor.getSpecialization().getName() : null;
+        String qualification = doctor.getQualification();
+        Integer experience = doctor.getExperience();
 
         DoctorVerificationHistory latestEntry = entries.isEmpty() ? null : entries.getFirst();
         Instant submittedAt = entries.stream()
@@ -369,10 +458,15 @@ public class DoctorVerificationService {
                 .findFirst()
                 .orElse(null);
 
+        boolean storageAvailable = documentStorage != null;
+        String documentStatus = resolveDocumentStatus(doctor, storageAvailable);
+
         return new DoctorVerificationQueueItemResponse(
                 doctor.getId(),
                 doctorName,
                 specialization,
+                qualification,
+                experience,
                 doctor.getVerificationStatus(),
                 submittedAt,
                 latestEntry != null ? latestEntry.getOccurredAt() : null,
@@ -380,6 +474,8 @@ public class DoctorVerificationService {
                 doctor.getRegistrationNumber(),
                 doctor.getMedicalCouncil(),
                 doctor.getRegistrationYear(),
+                documentStatus,
+                storageAvailable,
                 extractLatestRejectionReason(entries)
         );
     }

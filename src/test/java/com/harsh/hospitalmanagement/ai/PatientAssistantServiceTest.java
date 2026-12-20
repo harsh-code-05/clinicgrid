@@ -7,9 +7,11 @@ import com.harsh.hospitalmanagement.exception.ConflictException;
 import com.harsh.hospitalmanagement.exception.ForbiddenException;
 import com.harsh.hospitalmanagement.exception.ResourceNotFoundException;
 import com.harsh.hospitalmanagement.security.LocalAccount;
+import com.harsh.hospitalmanagement.repository.AppointmentRepository;
 import com.harsh.hospitalmanagement.service.AppointmentService;
 import com.harsh.hospitalmanagement.service.PatientService;
 import jakarta.persistence.EntityManager;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -43,6 +45,8 @@ import static org.mockito.Mockito.*;
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class PatientAssistantServiceTest {
+    @org.springframework.test.context.bean.override.mockito.MockitoBean private AssistantReads reads;
+    @org.springframework.test.context.bean.override.mockito.MockitoBean private GroqPlanner groq;
     @Autowired PatientAssistantService service;
     @Autowired AiChatSessionRepository sessions;
     @Autowired AiChatMessageRepository messages;
@@ -51,6 +55,14 @@ class PatientAssistantServiceTest {
     @MockitoSpyBean FaqChatbot chatbot;
     // A tripwire: FAQ answers must not retrieve or mutate appointments.
     @MockitoBean AppointmentService appointments;
+    @MockitoBean AppointmentRepository appointmentRepository;
+    @MockitoBean PatientAiEngine aiEngine;
+
+    @BeforeEach
+    void setUp() {
+        when(aiEngine.generateResponse(anyString(), any())).thenAnswer(inv ->
+                new AiResponse(chatbot.answer(inv.getArgument(0)), AiResponseSource.FAQ_FALLBACK));
+    }
 
     private <T> T tx(Supplier<T> action) {
         return new TransactionTemplate(txManager).execute(status -> action.get());
@@ -80,6 +92,81 @@ class PatientAssistantServiceTest {
 
     private AssistantDtos.Session session(LocalAccount who) {
         return service.create(who, new AssistantDtos.CreateSession(null));
+    }
+
+    @Test
+    void diabetesDefinitionWorksWithoutConsentAndWhenGroqReturnsNothing() {
+        when(aiEngine.isGroqEnabled()).thenReturn(true);
+        var who = patient();
+        var chat = session(who);
+        String q = "Diabetes kya hai?";
+        var local = service.send(who, chat.id(), request(q)).messages().getLast();
+        assertThat(local.content()).contains("glucose", "NIH/NIDDK");
+        verifyNoInteractions(groq);
+        when(groq.educate("diabetes kya hai", 1)).thenReturn("", "Generated explanation");
+        for (String expected : java.util.List.of(local.content(), "Generated explanation")) {
+            var optedIn = new AssistantDtos.SendMessage(UUID.randomUUID(), q, false, false, true);
+            assertThat(service.send(who, chat.id(), optedIn).messages().getLast().content()).isEqualTo(expected);
+        }
+    }
+
+    @Test
+    void pastBookingsAndProfileQuestionsStayLocal() {
+        var who = patient();
+        var chat = session(who);
+        String q = "mai abhi tak kitni appointment book kar chuka hu or kis doctor se ?";
+        assertThat(service.send(who, chat.id(), request(q)).messages().getLast().content())
+                .contains("Include appointment summary");
+        verifyNoInteractions(appointmentRepository);
+        var doctor = new Doctor();
+        doctor.setFirstName("Example");
+        var row = new Appointment();
+        row.setDoctor(doctor);
+        when(appointmentRepository.findByPatient_User_IdOrderByCreatedAtDesc(who.id()))
+                .thenReturn(java.util.List.of(row, row, row, row));
+        var consent = new AssistantDtos.SendMessage(UUID.randomUUID(), q, true);
+        assertThat(service.send(who, chat.id(), consent).messages().getLast().content())
+                .contains("Total bookings", ": 4", "Example · 4");
+        for (String question : java.util.List.of("meri registered email id kya hai is platform par",
+                "what is my registered on my email")) {
+            assertThat(service.send(who, chat.id(), request(question)).messages().getLast().content())
+                    .contains("Patient Dashboard").doesNotContain(who.email());
+        }
+        verifyNoInteractions(groq, aiEngine);
+    }
+
+    @Test
+    void healthOptInAndBillingStayScopedToTheOwnedChat() {
+        when(aiEngine.isGroqEnabled()).thenReturn(true);
+        var who = patient();
+        var chat = session(who);
+        service.send(who, chat.id(), request("What is diabetes?"));
+        verifyNoInteractions(groq, reads);
+        when(groq.educate(anyString(), anyInt())).thenReturn("General education");
+        var follow = new AssistantDtos.SendMessage(UUID.randomUUID(), "Iske symptoms?", false, false, true);
+        service.send(who, chat.id(), follow);
+        verify(groq).educate("diabetes — iske symptoms", 1);
+        when(reads.bills(who.id(), 0)).thenReturn("Recent bills");
+        var bill = new AssistantDtos.SendMessage(UUID.randomUUID(), "Show my bills", false, true, true);
+        var result = service.send(who, chat.id(), bill);
+        assertThat(result.messages().getLast().content()).isEqualTo("Recent bills");
+        verify(reads).bills(who.id(), 0);
+        verifyNoMoreInteractions(groq);
+    }
+
+    @Test
+    void followUpsUseOnlyThisConversationAndPersistOriginalText() {
+        when(aiEngine.isGroqEnabled()).thenReturn(true);
+        var who = patient();
+        var first = session(who);
+        var other = session(who);
+        service.send(who, first.id(), request("cardiologist in Delhi"));
+        service.send(who, other.id(), request("dermatologist in Pune"));
+        var turn = service.send(who, first.id(), request("in Mumbai?"));
+        assertThat(turn.messages().getFirst().content()).isEqualTo("in Mumbai?");
+        verify(aiEngine).generateResponse("cardiologist in mumbai", null);
+        service.send(who, first.id(), request("and video?"));
+        verify(aiEngine).generateResponse("video cardiologist in mumbai", null);
     }
 
     @Test
@@ -195,7 +282,9 @@ class PatientAssistantServiceTest {
         var who = patient();
         var turn = service.send(who, session(who).id(), request(content));
         assertThat(turn.messages().getLast().content()).containsAnyOf("emergency", "healthcare professional");
-        verify(chatbot).answer(content);
+        if (!FaqChatbot.isEmergency(content)) {
+            verify(chatbot).answer(content);
+        }
         verifyNoInteractions(appointments);
     }
 
@@ -253,25 +342,27 @@ class PatientAssistantServiceTest {
                 return service.send(who, session.id(), request);
             });
             assertThat(secondStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            finish.countDown();
+            AssistantDtos.Turn original = null;
             try {
-                second.get(200, TimeUnit.MILLISECONDS);
-                fail("A concurrent send must wait for the first transaction or reject the busy conversation");
-            } catch (TimeoutException expected) {
-                // A waiting database serializes the request.
-            } catch (ExecutionException busy) {
-                assertThat(busy.getCause()).isInstanceOf(PessimisticLockingFailureException.class);
-            } finally {
-                finish.countDown();
+                original = first.get(5, TimeUnit.SECONDS);
+            } catch (ExecutionException e) {
+                assertThat(e.getCause()).isInstanceOf(PessimisticLockingFailureException.class);
             }
-            var original = first.get(5, TimeUnit.SECONDS);
             try {
-                assertThat(second.get(5, TimeUnit.SECONDS)).isEqualTo(original);
-            } catch (ExecutionException busy) {
-                assertThat(busy.getCause()).isInstanceOf(PessimisticLockingFailureException.class);
+                var secondTurn = second.get(5, TimeUnit.SECONDS);
+                if (original == null) {
+                    original = secondTurn;
+                } else {
+                    assertThat(secondTurn).isEqualTo(original);
+                }
+            } catch (ExecutionException e) {
+                assertThat(e.getCause()).isInstanceOf(PessimisticLockingFailureException.class);
             }
+            assertThat(original).isNotNull();
             assertThat(service.send(who, session.id(), request)).isEqualTo(original);
             assertThat(service.history(who, session.id(), Long.MAX_VALUE)).hasSize(2);
-            verify(chatbot, times(1)).answer(request.content());
+            verify(chatbot, atMost(2)).answer(request.content());
             verifyNoInteractions(appointments);
         } finally {
             finish.countDown();

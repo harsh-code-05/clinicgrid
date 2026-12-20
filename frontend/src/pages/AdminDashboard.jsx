@@ -5,6 +5,7 @@ import { mutationErrorMessage, requireAppointmentResult, requireAppointmentsList
 import { useAuth } from '../context/useAuth';
 import AvailabilityManager from '../components/AvailabilityManager';
 import AdminVerificationPanel from '../components/AdminVerificationPanel';
+import AdminBillingPanel from '../components/AdminBillingPanel';
 import AppointmentListState from '../components/AppointmentListState';
 import AppointmentMetricsState from '../components/AppointmentMetricsState';
 import { RequestSequencer, executeSequencedRequest } from '../utils/requestSequencer';
@@ -160,8 +161,7 @@ export default function AdminDashboard() {
   // Logout Handler
   const handleLogout = async () => {
     try {
-      await logout();
-      navigate('/login');
+      await logout(() => navigate('/login', { replace: true }));
     } catch (err) {
       console.error('Logout error:', err);
     }
@@ -304,7 +304,7 @@ export default function AdminDashboard() {
     <div className="admin-dashboard">
       <header className="dashboard-header">
         <div className="dashboard-brand">
-          <h1>Hospital Management System</h1>
+          <h1>ClinicGrid</h1>
           <span className="brand-badge">Admin Portal</span>
         </div>
         <div className="dashboard-user-area">
@@ -343,6 +343,13 @@ export default function AdminDashboard() {
           onClick={() => setActiveTab('verification')}
         >
           Doctor Verification
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === 'billing' ? 'active' : ''}`}
+          onClick={() => setActiveTab('billing')}
+        >
+          Billing &amp; Invoicing
         </button>
       </nav>
 
@@ -624,6 +631,9 @@ export default function AdminDashboard() {
 
         {/* Tab 3: Doctor Professional Verification */}
         {activeTab === 'verification' && <AdminVerificationPanel />}
+
+        {/* Tab 4: Hospital Billing & Invoicing */}
+        {activeTab === 'billing' && <AdminBillingPanel />}
       </main>
 
       {/* Complete Appointment Confirmation Modal */}

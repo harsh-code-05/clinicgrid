@@ -33,11 +33,11 @@ public class AiChatSession {
     public AiChatSession(Patient patient, String title) {
         this.patient = patient;
         this.title = title;
-        this.createdAt = LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        this.createdAt = LocalDateTime.now(java.time.ZoneOffset.UTC).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         this.updatedAt = createdAt;
     }
 
     void touch() {
-        updatedAt = LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        updatedAt = LocalDateTime.now(java.time.ZoneOffset.UTC).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
     }
 }

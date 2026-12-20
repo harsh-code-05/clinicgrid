@@ -41,6 +41,9 @@ public class DoctorApplication {
     @Column(nullable = false)
     private Integer experience;
 
+    @Column(name = "practice_lgd_district_code")
+    private Integer practiceLgdDistrictCode;
+
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
     private ApplicationStatus status;

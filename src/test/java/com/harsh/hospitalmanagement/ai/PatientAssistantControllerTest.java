@@ -13,7 +13,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.http.HttpStatus;
 
-import java.time.LocalDateTime;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
@@ -61,10 +61,11 @@ class PatientAssistantControllerTest {
 
     @Test @WithLocalUser(username = "patient@test.invalid", roles = "PATIENT")
     void patientIdentityComesFromPrincipalAndExtraBodyIdIsIgnored() throws Exception {
-        var now = LocalDateTime.now();
+        var now = Instant.parse("2026-12-19T19:49:39Z");
         when(service.create(eq(account("patient@test.invalid")), any())).thenReturn(new AssistantDtos.Session(1L, "Chat", now, now));
         mvc.perform(post(ROOT).with(csrf()).contentType(MediaType.APPLICATION_JSON).content("{\"title\":\"Chat\",\"patientId\":999}"))
-                .andExpect(status().isCreated()).andExpect(jsonPath("$.id").value(1));
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.id").value(1))
+                .andExpect(jsonPath("$.updatedAt").value("2026-12-19T19:49:39Z"));
         verify(service).create(eq(account("patient@test.invalid")), eq(new AssistantDtos.CreateSession("Chat")));
     }
 
@@ -72,10 +73,11 @@ class PatientAssistantControllerTest {
     void ownedHistorySendAndDeletionUseLocalPrincipal() throws Exception {
         var who = account("patient@test.invalid");
         var message = new AssistantDtos.Message(2L, UUID.fromString("00000000-0000-0000-0000-000000000001"),
-                AiChatMessage.Role.USER, "Help with the portal", LocalDateTime.now());
+                AiChatMessage.Role.USER, "Help with the portal", Instant.parse("2026-12-19T19:49:39Z"));
         when(service.history(who, 1L, Long.MAX_VALUE)).thenReturn(List.of(message));
         when(service.send(eq(who), eq(1L), any())).thenReturn(new AssistantDtos.Turn(List.of(message)));
-        mvc.perform(get(ROOT + "/1/messages")).andExpect(status().isOk()).andExpect(jsonPath("$[0].content").value("Help with the portal"));
+        mvc.perform(get(ROOT + "/1/messages")).andExpect(status().isOk()).andExpect(jsonPath("$[0].content").value("Help with the portal"))
+                .andExpect(jsonPath("$[0].createdAt").value("2026-12-19T19:49:39Z"));
         mvc.perform(post(ROOT + "/1/messages").with(csrf()).contentType(MediaType.APPLICATION_JSON).content(BODY))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.messages[0].id").value(2));
         mvc.perform(delete(ROOT + "/1").with(csrf())).andExpect(status().isNoContent());
@@ -127,6 +129,6 @@ class PatientAssistantControllerTest {
                         .content("{\"requestId\":\"00000000-0000-0000-0000-000000000001\",\"content\":\"How do I book?\",\"includeAppointments\":true,\"patientId\":999}"))
                 .andExpect(status().isOk());
         verify(service).send(eq(account("patient@test.invalid")), eq(1L),
-                eq(new AssistantDtos.SendMessage(UUID.fromString("00000000-0000-0000-0000-000000000001"), "How do I book?")));
+                eq(new AssistantDtos.SendMessage(UUID.fromString("00000000-0000-0000-0000-000000000001"), "How do I book?", true)));
     }
 }

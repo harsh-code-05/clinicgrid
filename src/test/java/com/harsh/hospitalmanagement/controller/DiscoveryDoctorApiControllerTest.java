@@ -238,4 +238,18 @@ class DiscoveryDoctorApiControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(0));
     }
+
+    @Test
+    void forwardsOptionalSearchQueryAndPageAndValidatesPageBounds() throws Exception {
+        when(discoveryService.discoverDoctors(3L, null, null, null, "mehta", 1)).thenReturn(List.of());
+        mvc.perform(get(DISCOVERY_DOCTORS).param("specializationId", "3").param("q", "mehta").param("page", "1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(0));
+
+        when(discoveryService.discoverDoctors(null, null, null, null, null, -1))
+                .thenThrow(new BadRequestException("Query parameter 'page' must be between 0 and 1000."));
+        mvc.perform(get(DISCOVERY_DOCTORS).param("page", "-1"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Query parameter 'page' must be between 0 and 1000."));
+    }
 }

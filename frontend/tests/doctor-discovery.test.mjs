@@ -3,8 +3,15 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { transformWithOxc } from 'vite';
+import {
+  isDate,
+  requirePracticeDistrictDirectory,
+  requireV2DiscoveryDoctors,
+  requireV2SlotOffers,
+} from '../src/api/responseValidation.js';
 import { RequestSequencer, executeSequencedRequest } from '../src/utils/requestSequencer.js';
-import { LOCATION_FILTER_DEFAULTS, discoveryQuery, locationDraft, selectedLocationFilters } from '../src/utils/discoveryLocation.js';
+import { getSchedulingTodayIso } from '../src/utils/schedulingDate.js';
+import { LOCATION_FILTER_DEFAULTS, discoveryQuery, formatLocation, locationDraft, selectedLocationFilters } from '../src/utils/discoveryLocation.js';
 
 function componentSource(path) {
   return readFileSync(new URL(path, import.meta.url), 'utf8')
@@ -72,7 +79,7 @@ const SAMPLE_DOCTOR = {
 
 async function setup({
   user = null,
-  searchParams = new URLSearchParams(),
+  searchParams = new URLSearchParams('specializationId=1'),
   apiHandlers = {},
 } = {}) {
   const hooks = [];
@@ -86,22 +93,43 @@ async function setup({
     currentParams = typeof next === 'function' ? next(currentParams) : next;
   };
 
+  const JSON_HEADERS = { 'content-type': 'application/json' };
+  const wrapJson = (res) => {
+    if (res && typeof res === 'object' && !res.headers && 'data' in res) {
+      return { status: 200, headers: JSON_HEADERS, ...res };
+    }
+    return res;
+  };
+
   const defaultApi = {
     get: async (url, config = {}) => {
       apiCalls.push({ url, config });
+      if (apiHandlers.get) {
+        return wrapJson(await apiHandlers.get(url, config));
+      }
       if (url === '/specializations') {
-        return { data: [{ id: 1, name: 'Cardiology' }, { id: 2, name: 'Dermatology' }] };
+        return { status: 200, headers: JSON_HEADERS, data: [{ id: 1, name: 'Cardiology' }, { id: 2, name: 'Dermatology' }] };
       }
       if (url === '/v2/discovery/doctors') {
-        return { data: [SAMPLE_DOCTOR] };
+        return { status: 200, headers: JSON_HEADERS, data: [SAMPLE_DOCTOR] };
       }
-      return { data: [] };
+      if (url === '/v2/discovery/districts') {
+        return {
+          status: 200,
+          headers: JSON_HEADERS,
+          data: [{ code: 27, name: 'Maharashtra', districts: [{ code: 490, name: 'Pune' }] }],
+        };
+      }
+      return { status: 200, headers: JSON_HEADERS, data: [] };
     },
-    ...apiHandlers,
   };
 
   const context = vm.createContext({
-    h: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    h: (type, props, ...children) => (
+      typeof type === 'function'
+        ? type({ ...(props ?? {}), children })
+        : { type, props: props ?? {}, children }
+    ),
     Fragment: Symbol('Fragment'),
     useAuth: () => ({ user }),
     useNavigate: () => (target) => {
@@ -135,17 +163,23 @@ async function setup({
       }
     },
     api: defaultApi,
+    isDate,
+    getSchedulingTodayIso,
     RequestSequencer,
     executeSequencedRequest,
+    requirePracticeDistrictDirectory,
+    requireV2DiscoveryDoctors,
+    requireV2SlotOffers,
     LOCATION_FILTER_DEFAULTS,
     discoveryQuery,
+    formatLocation,
     locationDraft,
     selectedLocationFilters,
     AbortController,
     URLSearchParams,
     PublicHeader: () => ({ type: 'header', props: { className: 'public-header' } }),
     PublicFooter: () => ({ type: 'footer', props: { className: 'public-footer' } }),
-    DiscoverySearchForm: (props) => ({ type: 'form', props: { className: 'discovery-search' } }),
+    DiscoverySearchForm: (props) => ({ type: 'form', props: { ...props, className: 'discovery-search' } }),
     LocationAutocomplete: (props) => ({ type: 'input', props }),
     SectionHeading: (props) => ({ type: 'div', props: { className: 'section-heading' }, children: [props.title] }),
   });
@@ -258,7 +292,7 @@ test('empty doctor response renders friendly empty state with clear filters butt
 
   const clearBtn = nodes(emptyNode).find((n) => n.type === 'button');
   assert.ok(clearBtn, 'Clear filters button should be present');
-  assert.match(text(clearBtn), /Clear All Filters/);
+  assert.match(text(clearBtn), /Clear search/);
 });
 
 test('successful doctor response renders doctor card with verified badge, modes, clinics, fees', async () => {
@@ -454,4 +488,322 @@ test('component unmount cancels active in-flight request without errors', async 
   pending.resolve({ data: [SAMPLE_DOCTOR] });
   await flush();
   // No error thrown
+});
+
+test('multi-clinic fees, video-only doctors, state/district browse, HTML rejection, and slot preview handoff work cleanly', async () => {
+  const videoOnlyDoc = {
+    doctorId: 202,
+    firstName: 'Neha',
+    lastName: 'Kulkarni',
+    displayName: 'Dr. Neha Kulkarni',
+    specialization: { id: 2, name: 'Dermatology' },
+    experience: 6,
+    qualification: 'MBBS, DDVL',
+    consultationModes: ['VIDEO'],
+    videoConsultationFee: 350,
+    startingInClinicFee: null,
+    currency: 'INR',
+    clinics: [],
+  };
+  const multiClinicDoc = {
+    ...SAMPLE_DOCTOR,
+    startingInClinicFee: 600,
+    clinics: [
+      { id: 301, clinicName: 'Baner Polyclinic', address: '11 Baner Rd', locality: 'Baner', city: 'Pune', state: 'Maharashtra', postalCode: '411045', inClinicFee: 600 },
+      { id: 302, clinicName: 'Camp Heart Care', address: '22 MG Rd', locality: 'Camp', city: 'Pune', state: 'Maharashtra', postalCode: '411001', inClinicFee: 950 },
+    ],
+  };
+
+  const OFFER_1 = '11111111-1111-4111-8111-111111111111';
+  const OFFER_2 = '22222222-2222-4222-8222-222222222222';
+  const { render, navigations, getParams } = await setup({
+    user: { id: 8, role: 'PATIENT' },
+    apiHandlers: {
+      get: async (url, config) => {
+        if (url === '/specializations') return { data: [{ id: 1, name: 'Cardiology' }, { id: 2, name: 'Dermatology' }] };
+        if (url === '/v2/discovery/districts') {
+          return { data: [{ code: 27, name: 'Maharashtra', districts: [{ code: 490, name: 'Pune' }] }] };
+        }
+        if (url === '/v2/discovery/doctors') return { data: [multiClinicDoc, videoOnlyDoc] };
+        if (url === '/v2/discovery/doctors/101/slots') {
+          const d = config.params.date;
+          return {
+            data: [
+              { slotId: 501, date: d, startTime: '09:00:00', endTime: '09:30:00', locationId: 301, consultationMode: 'IN_CLINIC', fee: '600.00', currency: 'INR', offerVersion: OFFER_1 },
+              { slotId: 502, date: d, startTime: '11:00:00', endTime: '11:30:00', locationId: 302, consultationMode: 'IN_CLINIC', fee: '950.00', currency: 'INR', offerVersion: OFFER_2 },
+            ],
+          };
+        }
+        return { data: [] };
+      },
+    },
+  });
+
+  await render();
+  let tree = await render();
+  const fullText = text(tree);
+  assert.match(fullText, /Baner Polyclinic.*₹600/);
+  assert.match(fullText, /Camp Heart Care.*₹950/);
+  assert.match(fullText, /Video-only consultations available/);
+
+  submitDistrict(tree);
+  assert.equal(getParams().get('locationType'), 'DISTRICT');
+  assert.equal(getParams().get('locationId'), '490');
+  await render();
+  tree = await render();
+
+  // Expand details drawer, pick clinic 302 and slot 502, and verify booking handoff params
+  const detailsBtn = nodes(tree).find((n) => n.type === 'button' && text(n).trim() === 'Select Clinic & Slots');
+  detailsBtn.props.onClick();
+  await render();
+  tree = await render();
+  const selects = nodes(tree).filter((n) => n.type === 'select' && nodes(n).some((o) => text(o).includes('Camp Heart Care')));
+  assert.ok(selects.length > 0);
+  selects[0].props.onChange({ target: { value: '302' } });
+  tree = await render();
+  const slotBtns = nodes(tree).filter((n) => n.props?.className?.includes('discovery-slot-btn'));
+  assert.equal(slotBtns.length, 1);
+  assert.match(text(slotBtns[0]), /₹950/);
+  slotBtns[0].props.onClick();
+  tree = await render();
+  const continueBtn = nodes(tree).find((n) => n.type === 'button' && text(n).trim() === 'Continue with Selected Slot');
+  continueBtn.props.onClick();
+  assert.equal(navigations.length, 1);
+  assert.match(navigations[0], /doctorId=101/);
+  assert.match(navigations[0], /mode=IN_CLINIC/);
+  assert.match(navigations[0], /locationId=302/);
+  assert.match(navigations[0], /slotId=502/);
+  assert.match(navigations[0], new RegExp(`offerVersion=${OFFER_2}`));
+
+  // Non-JSON HTML payload is rejected fail-closed
+  const htmlErr = await setup({
+    apiHandlers: {
+      get: async (url) => {
+        if (url === '/specializations') return { status: 200, headers: { 'content-type': 'application/json' }, data: [] };
+        if (url === '/v2/discovery/doctors') return { status: 200, headers: { 'content-type': 'text/html' }, data: '<html/>' };
+        return { status: 200, headers: { 'content-type': 'application/json' }, data: [] };
+      },
+    },
+  });
+  await htmlErr.render();
+  const htmlTree = await htmlErr.render();
+  assert.match(text(htmlTree), /Unable to load doctors/);
+});
+
+test('clearing public preview date before and after resolution cancels request and clears stale slot selection', async () => {
+  const OFFER_A = '33333333-3333-4333-8333-333333333333';
+  const doc = {
+    doctorId: 201,
+    firstName: 'Kiran',
+    lastName: 'Das',
+    displayName: 'Dr. Kiran Das',
+    specialization: { id: 1, name: 'Cardiology' },
+    consultationModes: ['VIDEO'],
+    videoConsultationFee: 500,
+    startingInClinicFee: null,
+    clinics: [],
+  };
+  let pendingSlots = [];
+  const { render, navigations } = await setup({
+    user: { id: 8, role: 'PATIENT' },
+    apiHandlers: {
+      get: async (url, config) => {
+        if (url === '/specializations') return { status: 200, headers: { 'content-type': 'application/json' }, data: [] };
+        if (url === '/v2/discovery/districts') return { status: 200, headers: { 'content-type': 'application/json' }, data: [] };
+        if (url === '/v2/discovery/doctors') return { status: 200, headers: { 'content-type': 'application/json' }, data: [doc] };
+        if (url === '/v2/discovery/doctors/201/slots') {
+          const d = config.params.date;
+          const p = deferred();
+          pendingSlots.push({ date: d, signal: config.signal, ...p });
+          return p.promise;
+        }
+        return { status: 200, headers: { 'content-type': 'application/json' }, data: [] };
+      },
+    },
+  });
+
+  await render();
+  let tree = await render();
+
+  // Open drawer -> starts initial slot fetch -> resolve it and select a slot
+  nodes(tree).find((n) => n.type === 'button' && text(n).trim() === 'Select Clinic & Slots').props.onClick();
+  await render();
+  tree = await render();
+  assert.equal(pendingSlots.length, 1);
+  pendingSlots[0].resolve({
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+    data: [{
+      slotId: 801,
+      date: pendingSlots[0].date,
+      startTime: '10:00:00',
+      endTime: '10:30:00',
+      locationId: null,
+      consultationMode: 'VIDEO',
+      fee: '500.00',
+      currency: 'INR',
+      offerVersion: OFFER_A,
+    }],
+  });
+  await render();
+  tree = await render();
+  nodes(tree).find((n) => n.props?.className?.includes('discovery-slot-btn')).props.onClick();
+  tree = await render();
+  assert.ok(nodes(tree).find((n) => n.type === 'button' && text(n).trim() === 'Continue with Selected Slot'));
+
+  // Change date to another valid date (leaves request in-flight) then clear date before resolving
+  const dateInput = nodes(tree).find((n) => n.type === 'input' && n.props?.type === 'date');
+  dateInput.props.onChange({ target: { value: '2099-07-01' } });
+  await render();
+  tree = await render();
+  assert.equal(pendingSlots.length, 2);
+
+  const dateInput2 = nodes(tree).find((n) => n.type === 'input' && n.props?.type === 'date');
+  dateInput2.props.onChange({ target: { value: '' } });
+  await render();
+  tree = await render();
+  assert.equal(pendingSlots[1].signal.aborted, true);
+  pendingSlots[1].resolve({
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+    data: [{
+      slotId: 802,
+      date: '2099-07-01',
+      startTime: '11:00:00',
+      endTime: '11:30:00',
+      locationId: null,
+      consultationMode: 'VIDEO',
+      fee: '500.00',
+      currency: 'INR',
+      offerVersion: OFFER_A,
+    }],
+  });
+  tree = await render();
+
+  // Stale slots and selection must be gone, and continuing omits date/slotId/offerVersion
+  assert.equal(nodes(tree).filter((n) => n.props?.className?.includes('discovery-slot-btn')).length, 0);
+  const contBtn = nodes(tree).find((n) => n.type === 'button' && text(n).trim() === 'Continue to Booking');
+  assert.ok(contBtn);
+  contBtn.props.onClick();
+  assert.equal(navigations.length, 1);
+  assert.doesNotMatch(navigations[0], /slotId=/);
+  assert.doesNotMatch(navigations[0], /offerVersion=/);
+  assert.doesNotMatch(navigations[0], /date=/);
+});
+
+function submitDistrict(tree) {
+  nodes(tree).find(n => n.props?.className === 'discovery-search').props.onSubmit({
+    ...LOCATION_FILTER_DEFAULTS, locationId: '490', locationName: 'Pune',
+    locationState: 'Maharashtra', locationType: 'DISTRICT',
+  });
+}
+
+test('empty discovery does not fetch or show doctors and clearing location removes the prior district', async () => {
+  const { render, getParams, apiCalls } = await setup({ searchParams: new URLSearchParams() });
+  let tree = await render();
+  assert.equal(apiCalls.some(c => c.url === '/v2/discovery/doctors'), false);
+  assert.equal(nodes(tree).some(n => n.props?.className === 'doctor-card'), false);
+  submitDistrict(tree);
+  await render();
+  tree = await render();
+  assert.equal(getParams().get('locationId'), '490');
+  nodes(tree).find(n => n.props?.className === 'discovery-search').props.onSubmit(LOCATION_FILTER_DEFAULTS);
+  assert.equal(getParams().toString(), '');
+  tree = await render();
+  assert.equal(nodes(tree).some(n => n.props?.className === 'doctor-card'), false);
+});
+
+test('discovery page offers Load more doctors when first page reaches 50 results and appends page 1', async () => {
+  const firstPage = Array.from({ length: 50 }, (_, idx) => ({
+    ...SAMPLE_DOCTOR,
+    doctorId: 100 + idx,
+    displayName: `Dr. PageZero ${idx}`,
+  }));
+  const secondPage = [{
+    ...SAMPLE_DOCTOR,
+    doctorId: 250,
+    displayName: 'Dr. PageOne Specialist',
+  }];
+
+  const { render, apiCalls } = await setup({
+    apiHandlers: {
+      get: async (url, config) => {
+        if (url === '/specializations') return { data: [] };
+        if (url === '/v2/discovery/districts') return { data: [] };
+        if (url === '/v2/discovery/doctors') {
+          return { data: config?.params?.page === 1 ? secondPage : firstPage };
+        }
+        return { data: [] };
+      },
+    },
+  });
+
+  await render();
+  let tree = await render();
+  const loadMoreBtn = nodes(tree).find((n) => n.type === 'button' && text(n).trim() === 'Load more doctors');
+  assert.ok(loadMoreBtn, 'Expected Load more doctors button when 50 doctors are returned');
+  await loadMoreBtn.props.onClick();
+  tree = await render();
+
+  assert.equal(
+    apiCalls.some((c) => c.url === '/v2/discovery/doctors' && c.config?.params?.page === 1),
+    true,
+  );
+  assert.match(text(tree), /Dr\. PageOne Specialist/);
+  assert.equal(nodes(tree).some((n) => n.type === 'button' && text(n).trim() === 'Load more doctors'), false);
+});
+
+test('discovery page discards stale Load more doctors response if filters change while in flight', async () => {
+  const firstPage = Array.from({ length: 50 }, (_, idx) => ({
+    ...SAMPLE_DOCTOR,
+    doctorId: 100 + idx,
+    displayName: `Dr. InitialPageZero ${idx}`,
+  }));
+  let resolvePageOne;
+  const slowPageOne = new Promise((resolve) => {
+    resolvePageOne = resolve;
+  });
+  const filteredPageZero = [{
+    ...SAMPLE_DOCTOR,
+    doctorId: 401,
+    displayName: 'Dr. FilteredResult Only',
+  }];
+
+  const { render } = await setup({
+    apiHandlers: {
+      get: async (url, config) => {
+        if (url === '/specializations') return { data: [] };
+        if (url === '/v2/discovery/districts') {
+          return { data: [{ code: 27, name: 'Maharashtra', districts: [{ code: 490, name: 'Pune' }] }] };
+        }
+        if (url === '/v2/discovery/doctors') {
+          if (config?.params?.page === 1) return slowPageOne;
+          if (String(config?.params?.locationId) === '490') return { data: filteredPageZero };
+          return { data: firstPage };
+        }
+        return { data: [] };
+      },
+    },
+  });
+
+  await render();
+  let tree = await render();
+  const loadMoreBtn = nodes(tree).find((n) => n.type === 'button' && text(n).trim() === 'Load more doctors');
+  assert.ok(loadMoreBtn);
+  const pendingLoadMore = loadMoreBtn.props.onClick();
+
+  submitDistrict(tree);
+  tree = await render();
+  await flush(8);
+  tree = await render();
+  assert.match(text(tree), /Dr\. FilteredResult Only/);
+
+  resolvePageOne({
+    data: [{ ...SAMPLE_DOCTOR, doctorId: 999, displayName: 'Dr. StalePageOne Polluter' }],
+  });
+  await pendingLoadMore;
+  await flush(6);
+  tree = await render();
+  assert.doesNotMatch(text(tree), /Dr\. StalePageOne Polluter/);
+  assert.match(text(tree), /Dr\. FilteredResult Only/);
 });
