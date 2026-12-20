@@ -4,6 +4,7 @@ import com.harsh.hospitalmanagement.entity.Bill;
 import com.harsh.hospitalmanagement.enums.BillStatus;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -31,10 +32,13 @@ public interface BillRepository extends JpaRepository<Bill, Long> {
 
     List<Bill> findByPatient_User_IdOrderByIssuedAtDesc(Long patientUserId);
 
+    @EntityGraph(attributePaths = {"patient.user", "doctor.specialization", "appointment.slot", "paidByAdmin", "voidedByAdmin"})
     List<Bill> findByPatient_IdOrderByIssuedAtDesc(Long patientId);
 
+    @EntityGraph(attributePaths = {"patient.user", "doctor.specialization", "appointment.slot", "paidByAdmin", "voidedByAdmin"})
     List<Bill> findAllByOrderByIssuedAtDesc();
 
+    @EntityGraph(attributePaths = {"patient.user", "doctor.specialization", "appointment.slot", "paidByAdmin", "voidedByAdmin"})
     List<Bill> findByStatusOrderByIssuedAtDesc(BillStatus status);
 
     boolean existsByAppointment_Id(Long appointmentId);

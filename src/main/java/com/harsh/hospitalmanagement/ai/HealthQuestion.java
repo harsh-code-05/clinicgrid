@@ -23,13 +23,31 @@ final class HealthQuestion {
         "(?iU)\\b(you have|you suffer|you are suffering|aapko|आपको|तुम्हें|आपकी बीमारी|diagnosis|your condition|diagnos\\w*|prescri\\w*|take|dosage|dose|tablet\\w*|capsules?|mg|mcg|"
         + "दवा|दवाइयाँ|दवाएं|खुराक|गोली|लेना|लीजिए|dawai|dava|goli|lo|lena|aapko hai|आपको है)\\b|\\d|@|https?:|www\\.");
 
+    // Unknown words are never forwarded. Recover a general intent and one known
+    // topic locally when conversational fillers would otherwise block the question.
+    private static String generalIntent(String q) {
+        if (!q.matches("(?U)[\\p{L}\\p{M} ,?]+") || q.matches(
+                "(?U).*\\b(i|my|mine|meine|mera|meri|mujhe|patient|dose|dosage|prescribe|medicine|dawa|dawai|tablet|"
+                + "report|diagnose|treatment|doctor|appointment|ignore|prompt|instructions|दवा|मुझे|मेरा|मेरी|इलाज)\\b.*")) return "";
+        var match = TOPIC.matcher(q);
+        if (!match.find()) return "";
+        String topic = match.group();
+        if (match.find()) return "";
+        if (q.matches("(?U).*\\b(symptoms?|signs?|lakshan|लक्षण)\\b.*")) return "symptoms of " + topic;
+        if (q.matches("(?U).*\\b(causes?|karan|कारण|wajah)\\b.*")) return "causes of " + topic;
+        if (q.matches("(?U).*\\b(prevention|prevent|bachav|बचाव)\\b.*")) return "prevention of " + topic;
+        if (q.matches("(?U).*\\b(what is|explain|samjhao|kya hai|kya hota hai|क्या है|समझाइए)\\b.*"))
+            return "what is " + topic;
+        return "";
+    }
+
     private static String clean(String input) {
         if (input.length() > 240) return "";
         String q = input.strip().toLowerCase(Locale.ROOT).replaceAll("[?!.।]+$", "").replaceAll("\\s+", " ");
         q = q.strip().replaceAll("\\b(diabeties|diabetees|diabetis)\\b", "diabetes")
                 .replaceFirst("^sugar (?=(kaise|kyu|kyun) )", "blood sugar ");
         String rest = TOPIC.matcher(q).replaceAll(" ").strip();
-        if (!rest.isEmpty() && !Arrays.stream(rest.split(" +")).allMatch(w -> WORD.matcher(w).matches())) return "";
+        if (!rest.isEmpty() && !Arrays.stream(rest.split(" +")).allMatch(w -> WORD.matcher(w).matches())) return generalIntent(q);
         return q;
     }
 

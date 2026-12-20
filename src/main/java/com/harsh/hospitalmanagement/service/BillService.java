@@ -220,6 +220,10 @@ public class BillService {
             throw new ConflictException("ONLY_UNPAID_BILLS_CAN_BE_PAID", "Only UNPAID bills can be settled");
         }
 
+        if (bill.getAppointment().getStatus() == AppointmentStatus.CANCELLED) {
+            throw new ConflictException("APPOINTMENT_CANCELLED", "A cancelled appointment cannot be paid");
+        }
+
         User admin = userRepository.findById(actor.id())
                 .orElseThrow(() -> new ResourceNotFoundException("Admin user profile not found"));
 
@@ -294,6 +298,24 @@ public class BillService {
         LocalDateTime now = LocalDateTime.now(clock);
         String reason = (request != null && request.getReason() != null) ? request.getReason().trim() : "Administrative void";
 
+        return toBillResponse(voidInvoice(bill, admin, now, reason, actor, role));
+    }
+
+    // Caller holds the appointment lock. Serialize cancellation with payment and voiding.
+    @Transactional(propagation = Propagation.MANDATORY)
+    void reconcileCancellation(Long appointmentId, LocalAccount actor, String role) {
+        var existing = billRepository.findByAppointmentIdForUpdate(appointmentId);
+        if (existing.isEmpty()) return;
+        Bill bill = existing.get();
+        if (bill.getStatus() == BillStatus.VOID) return;
+        if (bill.getStatus() != BillStatus.UNPAID) {
+            throw new ConflictException("PAID_APPOINTMENT_CANCELLATION_BLOCKED",
+                    "This appointment has a paid invoice. Contact billing before cancelling.");
+        }
+        voidInvoice(bill, null, LocalDateTime.now(clock), "Appointment cancelled", actor, role);
+    }
+
+    private Bill voidInvoice(Bill bill, User admin, LocalDateTime now, String reason, LocalAccount actor, String role) {
         bill.setStatus(BillStatus.VOID);
         bill.setVoidedAt(now);
         bill.setVoidedByAdmin(admin);
@@ -312,7 +334,7 @@ public class BillService {
                 null
         );
 
-        return toBillResponse(saved);
+        return saved;
     }
 
     @Transactional(readOnly = true)
