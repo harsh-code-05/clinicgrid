@@ -54,7 +54,7 @@ export default function HomePage() {
       <main>
         <section className="home-hero"><div className="hms-container home-hero__content">
           <div className="home-hero__copy"><span className="eyebrow">ClinicGrid · HEALTHCARE DISCOVERY</span><h1>Find the right doctor.<br />Get the care you deserve.</h1><p>Discover verified doctors and trusted clinics across India.</p></div>
-          <img className="home-hero__image" src={heroImage} alt="Doctor speaking with a patient" />
+          <img className="home-hero__image" src={heroImage} fetchPriority="high" width="1280" height="960" alt="Doctor speaking with a patient" />
           <div className="home-hero__search"><DiscoverySearchForm initialSearch={{ city: '', specializationId: '', mode: '' }} specializations={specializations} onSubmit={openDiscovery} /></div>
         </div></section>
         <section className="hms-section"><div className="hms-container"><SectionHeading eyebrow="EXPLORE CARE" title="Popular specialties" description="Choose the right type of care for your needs." />
@@ -89,7 +89,10 @@ export default function HomePage() {
         </div></section>
         <section className="hms-section hms-section--tinted"><div className="hms-container"><SectionHeading eyebrow="THREE SIMPLE STEPS" title="How it works" description="From care to confirming your visit." /><div className="steps-grid"><InfoCard title="01 · Search doctors" copy="Choose a city, specialty and consultation mode." /><InfoCard title="02 · Compare clinics and availability" copy="Review verified clinic and appointment details when listings are available." /><InfoCard title="03 · Book your consultation" copy="Select a time and confirm the practice you want to visit." /></div></div></section>
         <section className="hms-section"><div className="hms-container"><SectionHeading eyebrow="CARE ON YOUR TERMS" title="Consultation options" description="Choose the format that suits your needs." /><div className="consultation-grid"><InfoCard title="In-clinic consultation" copy="Visit a nearby clinic. Compare fees and available times when public listings are available." action="Explore clinics" onAction={() => navigate('/discover?mode=IN_CLINIC')} /><InfoCard title="Video consultation" copy="Speak with a clinician remotely when a video consultation is available." action="Explore video visits" onAction={() => navigate('/discover?mode=VIDEO')} elevated /></div></div></section>
-        <section className="hms-section hms-section--tinted"><div className="hms-container"><SectionHeading eyebrow="PUBLIC DISCOVERY" title="Featured doctors and clinics" description="Verified doctor and clinic cards will appear here when the public discovery service is available." /><UnavailableState /></div></section>
+        <section className="hms-section hms-section--tinted"><div className="hms-container">
+          <SectionHeading eyebrow="DOCTOR SEARCH" title="Find an appointment near you" description="Search by specialty, location and date to compare doctors and available time slots." />
+          <a href="/discover">Find doctors and check availability</a>
+        </div></section>
       </main>
       <PublicFooter />
     </div>
@@ -98,4 +101,3 @@ export default function HomePage() {
 
 export function SectionHeading({ eyebrow, title, description }) { return <div className="section-heading">{eyebrow && <span className="eyebrow">{eyebrow}</span>}<h2>{title}</h2><p>{description}</p></div>; }
 export function InfoCard({ title, copy, action, onAction, elevated = false }) { return <article className={`info-card ${elevated ? 'info-card--elevated' : ''}`}><h3>{title}</h3><p>{copy}</p>{action && <button type="button" onClick={onAction}>{action}</button>}</article>; }
-export function UnavailableState() { return <section className="unavailable-state"><span aria-hidden="true">⌕</span><div><h3>Doctor listings are not available yet.</h3><p>Verified doctor and clinic listings will appear here once the public discovery service is available.</p></div></section>; }

@@ -1,1 +1,3 @@
-/*    /index.html   200
+/patient/*    /patient.html    200
+/doctor/*     /doctor.html     200
+/admin/*      /admin.html      200
