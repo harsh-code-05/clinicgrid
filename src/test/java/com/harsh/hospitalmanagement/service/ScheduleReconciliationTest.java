@@ -538,6 +538,50 @@ class ScheduleReconciliationTest {
                 .isEqualTo(AppointmentStatus.CANCELLED);
     }
 
+    private Long billedVisit(Patient patient) {
+        Doctor doctor = doctor();
+        var clinic = locationService.create(doctor.getId(), clinic("Billing", "350.00"), authentication(doctor.getUser()));
+        var window = request(doctor, day, "09:00", "09:30");
+        window.setConsultationMode(ConsultationMode.IN_CLINIC);
+        window.setLocationId(clinic.getId());
+        var slot = generate(availabilityService.createAvailability(window, account(doctor.getUser()), false)).getFirst();
+        var visit = appointmentService.bookVersionedOffer(slot.getId(), day, slot.getOfferVersion(),
+                "Checkup", account(patient.getUser()));
+        billing.generateBillForAppointment(visit.getId(), admin, "ROLE_ADMIN");
+        return visit.getId();
+    }
+
+    @Test
+    void cancellationVoidsUnpaidInvoiceExactlyOnce() {
+        var patient = patient();
+        var id = billedVisit(patient);
+        var actor = account(patient.getUser());
+        appointmentService.cancelAppointment(id, actor, "ROLE_PATIENT");
+        appointmentService.cancelAppointment(id, actor, "ROLE_PATIENT");
+        var bills = billing.getPatientBills(actor, "ROLE_PATIENT");
+        assertThat(bills).hasSize(1);
+        assertThat(bills.getFirst().getStatus().name()).isEqualTo("VOID");
+        assertThat(bills.getFirst().getAppointmentStatus()).isEqualTo("CANCELLED");
+        org.mockito.Mockito.verify(auditLogService).logEvent(eq(AuditEventType.BILL_VOIDED),
+                eq(actor.email()), eq("ROLE_PATIENT"), eq("Bill"), eq(bills.getFirst().getId()), any(), any());
+    }
+
+    @Test
+    void paidVisitCannotBeCancelledOrReleaseItsSlot() {
+        var patient = patient();
+        var id = billedVisit(patient);
+        var actor = account(patient.getUser());
+        var bill = billing.getPatientBills(actor, "ROLE_PATIENT").getFirst();
+        billing.markBillAsPaid(bill.getId(), new com.harsh.hospitalmanagement.dto.RecordPaymentRequest(),
+                admin, "ROLE_ADMIN");
+        assertThatThrownBy(() -> appointmentService.cancelAppointment(id, actor, "ROLE_PATIENT"))
+                .isInstanceOf(ConflictException.class).hasMessageContaining("paid invoice");
+        var saved = appointmentRepository.findById(id).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(AppointmentStatus.CONFIRMED);
+        assertThat(saved.getSlot().getStatus()).isEqualTo(SlotStatus.BOOKED);
+        assertThat(billing.getPatientBills(actor, "ROLE_PATIENT").getFirst().getStatus().name()).isEqualTo("PAID");
+    }
+
     private Appointment pricedVisit(Patient patient, Doctor doctor) {
         return transaction(() -> {
             AppointmentSlot slot = storeSlot(doctor, LocalDate.now().minusDays(2), "09:00", "09:30", null);

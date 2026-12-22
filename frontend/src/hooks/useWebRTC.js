@@ -291,9 +291,16 @@ export function useWebRTC({ appointmentId, roomDetails, onCallEnded }) {
         const signaling = new SignalingClient({
           onConnected: () => {
             if (!isMounted || isTerminatedRef.current) return;
+            // A new signaling socket does not invalidate a healthy media connection.
+            if (pcRef.current?.connectionState === 'connected') {
+              setConnectionState('connected');
+              setError(null);
+              sendCurrentMediaState();
+              return;
+            }
             setConnectionState('waiting_for_peer');
             // If signaling reconnected after prior session or interrupted negotiation, reset peer connection & offer guards
-            if (offerSentRef.current || isMakingOfferRef.current || pcRef.current?.connectionState === 'connected' || pcRef.current?.connectionState === 'disconnected' || pcRef.current?.connectionState === 'failed' || pcRef.current?.signalingState !== 'stable') {
+            if (offerSentRef.current || isMakingOfferRef.current || pcRef.current?.connectionState === 'disconnected' || pcRef.current?.connectionState === 'failed' || pcRef.current?.signalingState !== 'stable') {
               setupPeerConnection();
             }
             // Announce presence in room
@@ -350,6 +357,11 @@ export function useWebRTC({ appointmentId, roomDetails, onCallEnded }) {
 
             const msgType = (message.type || '').toUpperCase();
 
+            if ((msgType === 'JOIN' || msgType === 'READY') && currentPc.connectionState === 'connected'
+                && message.sessionId && message.sessionId === remoteSessionIdRef.current) {
+              sendCurrentMediaState();
+              return;
+            }
             if (msgType === 'JOIN') {
               const incomingSessionId = message.sessionId || null;
               const incomingSessionTime = parseSessionTime(incomingSessionId);

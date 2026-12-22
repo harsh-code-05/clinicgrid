@@ -459,6 +459,8 @@ public class AppointmentService {
             throw new BadRequestException("Appointment slot is not booked");
         }
 
+        billService.reconcileCancellation(appointmentId, actor, role);
+        requireActiveSession(activeSessionCheck);
         AppointmentSlotOutcome slotOutcome = releaseOrWithholdSlot(slot, appointment);
         appointment.markCancelled(normalizedReason, now, actor.id(), actorRole, slotOutcome);
 

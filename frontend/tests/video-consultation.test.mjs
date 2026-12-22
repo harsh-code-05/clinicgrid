@@ -1035,6 +1035,16 @@ test('useWebRTC hook - Deferred async SDP resolution, rejection recovery, and re
   assert.equal(connectedState.connectionState, 'connected', 'Call must reach connected');
   assert.equal(connectedState.error, null, 'Connected call must strictly retain no obsolete error banner');
 
+  docHarness.getSignalingClient().connect();
+  const replacement = docHarness.getLatestSocket();
+  assert.notEqual(replacement, docWs);
+  replacement.simulateServerMessage('CONNECTED\nversion:1.2\n\n\0');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(MockHookRTCPeerConnection.instances.at(-1), activePc);
+  assert.notEqual(activePc.signalingState, 'closed');
+  assert.equal(docHarness.render({ appointmentId: 17, roomDetails }).connectionState, 'connected');
+  assert.ok(!replacement.sentFrames.some(frame => frame.includes('"type":"JOIN"')));
+
   docHarness.unmount();
 });
 

@@ -81,9 +81,11 @@ public class Bill {
     @Column(name = "updated_at", nullable = false)
     private LocalDateTime updatedAt;
 
+    @org.hibernate.annotations.BatchSize(size = 32)
     @OneToMany(mappedBy = "bill", cascade = CascadeType.ALL, orphanRemoval = true)
     private List<BillItem> items = new ArrayList<>();
 
+    @org.hibernate.annotations.BatchSize(size = 32)
     @OneToMany(mappedBy = "bill", cascade = CascadeType.ALL, orphanRemoval = true)
     private List<PaymentRecord> paymentRecords = new ArrayList<>();
 

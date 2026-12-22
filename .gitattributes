@@ -1,2 +1,5 @@
 /mvnw text eol=lf
 *.cmd text eol=crlf
+
+# SQL release checksums are over LF bytes on every platform.
+/database/**/*.sql text eol=lf

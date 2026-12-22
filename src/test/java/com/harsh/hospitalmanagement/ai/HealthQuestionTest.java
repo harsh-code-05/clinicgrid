@@ -34,6 +34,15 @@ class HealthQuestionTest {
         assertTrue(HealthQuestion.definition("what is insulin", 0).contains("hormone"));
     }
 
+    @Test void freeFormPhrasingOnlySendsTheRecognizedTopicAndIntent() {
+        assertEquals("symptoms of asthma", HealthQuestion.resolve("Could you describe the early signs of asthma?", List.of()));
+        assertEquals("what is diabetes", HealthQuestion.resolve("Diabetes kya hai easy bhasha mein samjhao", List.of()));
+        assertEquals("causes of asthma", HealthQuestion.resolve("Asthma hone ki wajah bata sakte ho?", List.of()));
+        assertEquals("", HealthQuestion.resolve("Explain my diabetes report", List.of()));
+        assertEquals("", HealthQuestion.resolve("what is insulin dose for patient", List.of()));
+        assertEquals("", HealthQuestion.resolve("Explain diabetes for abc@example.com", List.of()));
+    }
+
     @Test void billingRequiresExplicitIntent() {
         assertTrue(AssistantReads.billQuestion("Show my bills"));
         assertFalse(AssistantReads.billQuestion("pay my bill"));

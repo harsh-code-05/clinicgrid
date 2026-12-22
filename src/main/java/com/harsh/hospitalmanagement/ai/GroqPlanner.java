@@ -57,8 +57,8 @@ class GroqPlanner {
             Reply in """ + " " + List.of("English", "natural Hinglish in Latin script", "Hindi in Devanagari").get(language);
         String generated = complete(system, safeQuestion);
         String checked = HealthQuestion.checked(generated);
-        if (checked.isBlank()) {
-            LOG.warn("Education fallback: {}", generated.isBlank() ? "no_usable_completion" : "health_filter");
+        if (!generated.isBlank() && checked.isBlank()) {
+            LOG.warn("Education fallback: health_filter");
         }
         return checked;
     }
@@ -70,8 +70,14 @@ class GroqPlanner {
                 + "endocrinology, gynecology, orthopedics. If unsure return unknown.", phrase);
     }
 
+    private static String unavailable(String reason) {
+        LOG.warn("Groq fallback: {}", reason);
+        return "";
+    }
+
     private String complete(String system, String question) {
-        if (key.isBlank() || !capacity.tryAcquire()) return "";
+        if (key.isBlank()) return unavailable("not_configured");
+        if (!capacity.tryAcquire()) return unavailable("busy");
         try {
             var payload = Map.of(
                 "model", "openai/gpt-oss-20b", "reasoning_effort", "low",
@@ -88,14 +94,18 @@ class GroqPlanner {
                 return "";
             }
             var choice = mapper.readTree(result.body()).path("choices").path(0);
-            if (!"stop".equals(choice.path("finish_reason").asText())) return "";
+            if (!"stop".equals(choice.path("finish_reason").asText())) return unavailable("incomplete");
             var content = choice.path("message").path("content");
-            return content.isString() ? PortalRequest.checked(content.asText()) : "";
+            if (!content.isString() || content.asText().isBlank()) return unavailable("empty_response");
+            String answer = PortalRequest.checked(content.asText());
+            return answer.isBlank() ? unavailable("portal_filter") : answer;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            return "";
-        } catch (java.io.IOException | RuntimeException unavailable) {
-            return "";
+            return unavailable("interrupted");
+        } catch (java.net.http.HttpTimeoutException timeout) {
+            return unavailable("timeout");
+        } catch (java.io.IOException | RuntimeException failure) {
+            return unavailable("transport_or_decode");
         } finally {
             capacity.release();
         }

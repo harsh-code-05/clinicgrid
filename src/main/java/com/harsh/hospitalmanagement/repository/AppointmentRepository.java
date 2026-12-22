@@ -3,6 +3,7 @@ package com.harsh.hospitalmanagement.repository;
 import com.harsh.hospitalmanagement.entity.Appointment;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -90,9 +91,12 @@ public interface AppointmentRepository extends JpaRepository<Appointment, Long> 
     @Query("SELECT a FROM Appointment a WHERE a.id = :id")
     Optional<Appointment> findByIdForUpdate(@Param("id") Long id);
 
+    @EntityGraph(attributePaths = {"patient.user", "doctor.user", "doctor.specialization", "slot"})
     List<Appointment> findByPatient_User_IdOrderByCreatedAtDesc(Long userId);
 
+    @EntityGraph(attributePaths = {"patient.user", "doctor.user", "doctor.specialization", "slot"})
     List<Appointment> findByDoctor_User_IdOrderByCreatedAtDesc(Long userId);
 
+    @EntityGraph(attributePaths = {"patient.user", "doctor.user", "doctor.specialization", "slot"})
     List<Appointment> findAllByOrderByCreatedAtDesc();
 }
