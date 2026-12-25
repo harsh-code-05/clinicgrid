@@ -1,4 +1,4 @@
-# ClinicGrid — Clinic Management and ConsultationPlatform
+# ClinicGrid — Clinic Management and Consultation Platform
 
 [ClinicGrid](https://clinicgrid.tech) helps patients find verified doctors, book appointments, and join two-way WebRTC video consultations. A Groq-powered AI assistant helps patients search for doctors and navigate the portal. Doctors manage their schedules and submit credentials for administrators to review.
 
